@@ -42,6 +42,7 @@ func TestResponsesZstdSettings(t *testing.T) {
 	record.Platform = capability.PlatformDeepseek
 	check(8192, 10)
 	require.NoError(t, NormalizeProviderProtocols(record))
+	record.Credentials = nil
 	record.Platform = capability.PlatformAnthropic
 	require.NoError(t, NormalizeProviderProtocols(record))
 }
