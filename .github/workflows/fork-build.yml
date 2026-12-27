@@ -43,27 +43,43 @@ jobs:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
 
-      - name: Compile all backend packages
-        working-directory: backend
-        run: go build ./...
-
-      - name: Build linux/amd64 binary
+      - name: Build backend
         working-directory: backend
         env:
           CGO_ENABLED: 0
           GOOS: linux
           GOARCH: amd64
         run: |
+          set +e
+          : > ../build.log
           mkdir -p ../prebuilt
-          go build -tags=embed -trimpath -o ../prebuilt/tokenrouter_linux_amd64 ./cmd/server
+          go build ./... >> ../build.log 2>&1
+          code=$?
+          go build -tags=embed -trimpath -o ../prebuilt/tokenrouter_linux_amd64 ./cmd/server >> ../build.log 2>&1
+          code2=$?
+          echo "compile=$code binary=$code2"
+          tail -60 ../build.log
+          if [ $code -ne 0 ] || [ $code2 -ne 0 ]; then exit 1; fi
+
+      - name: Publish build log
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f build.log ]; then
+            gh release view fork-build >/dev/null 2>&1 || gh release create fork-build --title "Fork build" --notes "Automated fork build"
+            gh release upload fork-build build.log --clobber || true
+          fi
 
       - name: Package
+        if: success()
         run: |
           cd prebuilt
           sha256sum tokenrouter_linux_amd64 > tokenrouter_linux_amd64.sha256
           tar czf tokenrouter_linux_amd64.tar.gz tokenrouter_linux_amd64
 
-      - name: Publish to fork-build release
+      - name: Publish binary to fork-build release
+        if: success()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

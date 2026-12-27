@@ -425,7 +425,7 @@ func (r *Runtime) checkBetaTokens(ctx context.Context, tokens []string) error {
 // policy for native Anthropic Messages requests. Non-API-key providers and
 // providers without compression enabled return nil (uncompressed JSON).
 func messagesZstdPolicy(target *gatewayadapter.ExecutionProvider) *httpclient.RequestZstd {
-	if target == nil || target.Record == nil {
+	if target == nil {
 		return nil
 	}
 	minBytes, level := target.Record.ResponsesZstd()

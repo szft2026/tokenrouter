@@ -271,7 +271,7 @@ func anthropicPolicyContext(ctx context.Context, c *gin.Context) context.Context
 // other provider (or a disabled policy) returns nil so the JSON body is sent
 // unchanged.
 func zstdPolicyForProvider(provider *gatewayprovider.ExecutionProvider) *httpclient.RequestZstd {
-	if provider == nil || provider.Record == nil {
+	if provider == nil {
 		return nil
 	}
 	minBytes, level := provider.Record.ResponsesZstd()
