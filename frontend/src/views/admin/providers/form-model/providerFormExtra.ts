@@ -239,6 +239,7 @@ export interface AnthropicCreateExtraDraft {
   anthropicPassthroughEnabled: boolean // direct forwarding toggle
   anthropicAPIKeyAuthScheme: AnthropicAPIKeyAuthScheme // API Key authentication scheme
   webSearchEmulationMode: string // web-search emulation policy
+  responsesZstd?: ResponsesZstdSettings // outbound zstd request compression controls
 }
 
 // buildAnthropicCreateExtra merges request policy only for Anthropic API Key creation.
@@ -265,6 +266,9 @@ export const buildAnthropicCreateExtra = (
     delete extra.web_search_emulation
   } else {
     extra.web_search_emulation = draft.webSearchEmulationMode
+  }
+  if (draft.responsesZstd) {
+    Object.assign(extra, draft.responsesZstd)
   }
 
   return Object.keys(extra).length > 0 ? extra : undefined
@@ -656,6 +660,7 @@ export function applyProviderExtraPatch(
     } else {
       newExtra.web_search_emulation = webSearchEmulationMode.value
     }
+    Object.assign(newExtra, responsesZstd.value)
     updatePayload.extra = newExtra
   }
 

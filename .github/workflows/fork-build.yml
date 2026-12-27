@@ -1,0 +1,71 @@
+name: Fork Build
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-amd64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: frontend/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        working-directory: frontend
+        run: pnpm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Compile all backend packages
+        working-directory: backend
+        run: go build ./...
+
+      - name: Build linux/amd64 binary
+        working-directory: backend
+        env:
+          CGO_ENABLED: 0
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          mkdir -p ../prebuilt
+          go build -tags=embed -trimpath -o ../prebuilt/tokenrouter_linux_amd64 ./cmd/server
+
+      - name: Package
+        run: |
+          cd prebuilt
+          sha256sum tokenrouter_linux_amd64 > tokenrouter_linux_amd64.sha256
+          tar czf tokenrouter_linux_amd64.tar.gz tokenrouter_linux_amd64
+
+      - name: Publish to fork-build release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view fork-build >/dev/null 2>&1 || gh release create fork-build --title "Fork build" --notes "Automated fork build"
+          gh release upload fork-build prebuilt/tokenrouter_linux_amd64.tar.gz prebuilt/tokenrouter_linux_amd64.sha256 --clobber

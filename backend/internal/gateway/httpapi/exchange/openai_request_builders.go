@@ -61,10 +61,11 @@ func (s *OpenAIRequests) Target(c *gin.Context, a *gatewayprovider.ExecutionProv
 // RoutingHint and Diagnostics.
 func (s *OpenAIRequests) responseOptions(ctx context.Context, c *gin.Context, provider *gatewayprovider.ExecutionProvider, token, targetURL, upstreamModel string, isCodexCLI bool, transport string, routerMatch ...egress.TLSFingerprintRouterMatchResult) openai.ResponsesRequestOptions {
 	routingHint, diagnostics := BindOpenAIHTTPRoutingCallbacks(ctx, provider, transport)
-	// Other platforms share these builders. Only ordinary HTTP Responses
-	// generation on OpenAI API keys owns the zstd policy.
+	// Other platforms share these builders. Any API-key provider can opt into
+	// outbound zstd for ordinary HTTP Responses generation; OAuth, Compact and
+	// native compaction paths stay uncompressed.
 	var compression *httpclient.RequestZstd
-	if provider != nil && provider.Record.IsOpenAI() && provider.Record.Type == capability.ProviderTypeAPIKey &&
+	if provider != nil && provider.Record.Type == capability.ProviderTypeAPIKey &&
 		gatewayhttp.OpenAIResponsesRequestPathSuffix(c) == "" && !gatewayhttp.IsOpenAINativeCompactionV2(c) {
 		minBytes, level := provider.Record.ResponsesZstd()
 		compression = &httpclient.RequestZstd{MinBytes: minBytes, Level: level}

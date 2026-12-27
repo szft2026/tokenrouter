@@ -52,6 +52,9 @@ type NativeAnthropicRequestOptions struct {
 	// CheckFinalBeta optionally validates the resolved outbound anthropic-beta
 	// header (including any provider override) against group block policies.
 	CheckFinalBeta func(context.Context, string) error
+	// RequestZstd optionally compresses the finalized JSON body for this
+	// dispatch. A nil policy leaves the body unchanged.
+	RequestZstd *httpclient.RequestZstd
 }
 
 // NativeAnthropicTargetURL validates a trimmed configured base and appends
@@ -174,7 +177,7 @@ func BuildNativeAnthropicRequest(ctx context.Context, body []byte, apiKey, targe
 		}
 	}
 
-	return req, body, nil
+	return o.RequestZstd.Apply(req, body), body, nil
 }
 
 func collectAnthropicHeaderValues(headers http.Header, name string) string {

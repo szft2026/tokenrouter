@@ -1495,6 +1495,7 @@
                 :options="webSearchEmulationOptions"
               />
             </SettingRow>
+            <ResponsesZstdFields v-model="responsesZstd" />
           </SettingsSection>
 
           <TLSFingerprintFields
@@ -3328,6 +3329,7 @@ const buildAnthropicExtra = (base?: Record<string, unknown>) =>
       anthropicPassthroughEnabled: anthropicPassthroughEnabled.value,
       anthropicAPIKeyAuthScheme: anthropicAPIKeyAuthScheme.value,
       webSearchEmulationMode: webSearchEmulationMode.value,
+      responsesZstd: responsesZstd.value,
     },
     base,
   )
