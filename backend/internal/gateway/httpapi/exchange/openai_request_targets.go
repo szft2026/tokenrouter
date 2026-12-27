@@ -186,7 +186,7 @@ func (s *OpenAIRequests) BuildAnthropic(ctx context.Context, c *gin.Context, pro
 	req, prepared, err := anthropic.BuildNativeAnthropicRequest(ctx, body, apiKey, targetURL, anthropic.NativeAnthropicRequestOptions{
 		Headers: headers, GetHeader: anthropic.GetHeaderRaw, OverrideValue: transport.BindExecutionHeaderValueWithModel(ctx, provider, wireModel),
 		RequestZstd: zstdPolicyForProvider(provider),
-		Sanitize: anthropic.SanitizeAnthropicBodyForBetaTokens, AllowedHeader: func(key string) bool { return anthropic.AllowedHeaders[key] },
+		Sanitize:    anthropic.SanitizeAnthropicBodyForBetaTokens, AllowedHeader: func(key string) bool { return anthropic.AllowedHeaders[key] },
 		WireCasing: anthropic.ResolveWireCasing, AddHeader: anthropic.AddHeaderRaw, SetHeader: anthropic.SetHeaderRaw,
 		AuthHeader: func(h http.Header, key string) {
 			anthropic.SetAPIKeyAuthHeader(h, gatewayprovider.ExecutionProtocolRecord(provider).GetAnthropicAPIKeyAuthScheme() == providercore.AnthropicAPIKeyAuthSchemeAuthorizationBearer, key)
