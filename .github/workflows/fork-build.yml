@@ -61,6 +61,24 @@ jobs:
           tail -60 ../build.log
           if [ $code -ne 0 ] || [ $code2 -ne 0 ]; then exit 1; fi
 
+      - name: Diagnostics (fmt, vet, targeted tests, frontend lint)
+        continue-on-error: true
+        run: |
+          set +e
+          {
+            echo "=== gofmt -l (backend) ==="
+            cd backend && gofmt -l . 2>&1
+            echo "=== go vet ==="
+            go vet ./internal/provider/ ./internal/gateway/provider/messages/ ./internal/upstream/anthropic/ ./internal/upstream/openai/ ./internal/gateway/httpapi/exchange/ 2>&1
+            echo "=== go test (targeted) ==="
+            go test ./internal/provider/ ./internal/gateway/provider/messages/ ./internal/upstream/anthropic/ ./internal/upstream/openai/ ./internal/gateway/httpapi/exchange/ 2>&1 | tail -80
+            cd ..
+            echo "=== frontend lint:check ==="
+            cd frontend && pnpm run lint:check 2>&1 | tail -60
+            echo "=== frontend typecheck ==="
+            pnpm run typecheck 2>&1 | tail -60
+          } >> ../build.log 2>&1
+
       - name: Publish build log
         if: always()
         env:
