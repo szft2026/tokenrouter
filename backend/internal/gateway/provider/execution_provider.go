@@ -1,0 +1,204 @@
+package provider
+
+import (
+	"time"
+
+	"github.com/TokenFlux/TokenRouter/internal/egress"
+	"github.com/TokenFlux/TokenRouter/internal/gateway/requeststate"
+	"github.com/TokenFlux/TokenRouter/internal/provider"
+	"github.com/TokenFlux/TokenRouter/internal/provider/modelrules"
+	"github.com/TokenFlux/TokenRouter/internal/routing"
+)
+
+// execution_provider.go constructs execution targets and supplies provider
+// views for routing, protocol handling, and completion.
+// A selected provider has persistent configuration and a route resolved for
+// one request attempt. ExecutionProvider keeps those values together, while
+// the adapter functions choose which fields a protocol, scheduler, or
+// completion consumer receives. Full-record conversions use the provider
+// module's copying rules and attach the process clock and location loader.
+// Reduced views borrow their nested values from the target.
+//
+// Keeping Record at the same address lets callbacks bound to the execution
+// target observe later credential or configuration updates. Replacing Record
+// leaves Route and Capabilities on that target intact; rebuilding a target
+// starts those request-specific fields at their zero values. Callers
+// synchronize mutation of targets and borrowed views.
+
+// ExecutionProvider combines provider configuration with the route and
+// optional capabilities resolved for a request attempt.
+type ExecutionProvider struct {
+	// Capabilities contains the resolution attached by request preparation;
+	// ExecutionModelAttributes reuses it when its target model matches.
+	Capabilities *modelrules.Resolution `json:"-"`
+	// request provider configuration
+	Record provider.Record `json:"-"`
+	// request attempt route
+	Route requeststate.AttemptRoute `json:"-"`
+	// Set only on a private text dispatch copy after the provider refresh.
+	// Never set this on a scheduler snapshot or a reusable session target.
+	boundTextPlan bool
+}
+
+// NewExecutionProvider copies a provider record into a request target using
+// provider.CopyRecordInto and sets the process clock and location loader. Nil
+// input returns nil; Route and Capabilities start unset.
+func NewExecutionProvider(value *provider.Record) *ExecutionProvider {
+	if value == nil {
+		return nil
+	}
+	out := &ExecutionProvider{}
+	provider.CopyRecordInto(&out.Record, value)
+	out.Record.Now = time.Now
+	out.Record.LoadLocation = time.LoadLocation
+	return out
+}
+
+// View returns the embedded record at its existing address, or nil for a nil
+// target. The record and its nested values remain owned by the target; callers
+// synchronize reads and mutations.
+func (value *ExecutionProvider) View() *provider.Record {
+	if value == nil {
+		return nil
+	}
+	return &value.Record
+}
+
+// ExecutionRecord returns a provider-module copy of the target's Record, or
+// nil for a nil target. It uses CloneRecord's supported-container copying
+// rules and supplies the process clock and location loader.
+func ExecutionRecord(value *ExecutionProvider) *provider.Record {
+	if value == nil {
+		return nil
+	}
+	out := provider.CloneRecord(&value.Record)
+	out.Now = time.Now
+	out.LoadLocation = time.LoadLocation
+	return out
+}
+
+// ApplyExecutionRecord copies provider fields into the existing Record address
+// and installs the process clock and location loader. Nil arguments are
+// ignored; the target's request Route and Capabilities remain available to
+// bound callbacks and later execution.
+func ApplyExecutionRecord(out *ExecutionProvider, value *provider.Record) {
+	if out == nil || value == nil {
+		return
+	}
+	provider.CopyRecordInto(&out.Record, value)
+	out.Record.Now = time.Now
+	out.Record.LoadLocation = time.LoadLocation
+}
+
+// ExecutionProviders converts provider records into execution targets using
+// CopyRecordInto for each element. Nil input stays nil, empty input stays
+// empty, and each target receives the process clock and location loader with
+// an unset request route.
+func ExecutionProviders(values []provider.Record) []ExecutionProvider {
+	if values == nil {
+		return nil
+	}
+	out := make([]ExecutionProvider, len(values))
+	for i := range values {
+		provider.CopyRecordInto(&out[i].Record, &values[i])
+		out[i].Record.Now = time.Now
+		out[i].Record.LoadLocation = time.LoadLocation
+	}
+	return out
+}
+
+// ExecutionModelPolicy combines a copied provider record with the target's
+// current attempt route for model checks. A nil target produces a policy with
+// both values unset; route assignment uses the route value as supplied.
+func ExecutionModelPolicy(value *ExecutionProvider) ModelPolicy {
+	out := ModelPolicy{Record: ExecutionRecord(value)}
+	if value != nil {
+		out.Route = value.Route
+	}
+	return out
+}
+
+// ExecutionProtocolRecord borrows the protocol configuration from the selected
+// target. Callers keep its credentials and extras stable during evaluation.
+func ExecutionProtocolRecord(value *ExecutionProvider) *provider.Record {
+	if value == nil {
+		return nil
+	}
+	v := &value.Record
+	return &provider.Record{Platform: v.Platform, Type: v.Type, Credentials: v.Credentials, Extra: v.Extra}
+}
+
+// ExecutionProtocolTarget combines the reduced provider view with the
+// attempt's resolved upstream protocol. A nil target produces an empty target;
+// the reduced record borrows credentials and extras from the execution target.
+func ExecutionProtocolTarget(value *ExecutionProvider) provider.ProtocolTarget {
+	out := provider.ProtocolTarget{Record: ExecutionProtocolRecord(value)}
+	if value != nil {
+		out.Protocol = value.Route.Protocol()
+	}
+	return out
+}
+
+// ExecutionSnapshot builds the candidate snapshot used for protocol and model
+// eligibility from the target's route and scheduling fields. Nil targets
+// return an empty snapshot; candidate construction follows ModelPolicy's
+// mapping and policy rules.
+func ExecutionSnapshot(value *ExecutionProvider) provider.ProviderSnapshot {
+	if value == nil {
+		return provider.ProviderSnapshot{}
+	}
+	v := ExecutionProtocolRecord(value)
+	v.ID = value.Record.ID
+	v.Status = value.Record.Status
+	v.Schedulable = value.Record.Schedulable
+	v.Concurrency = value.Record.Concurrency
+	v.Priority = value.Record.Priority
+	v.ExpiresAt = value.Record.ExpiresAt
+	return (ModelPolicy{Record: v, Route: value.Route}).CandidateSnapshot()
+}
+
+// ExecutionCandidatePlan returns the route's resolved candidate and its
+// presence flag for selection capture. A nil target returns an empty plan with
+// false, allowing consumers to distinguish an absent attempt route.
+func ExecutionCandidatePlan(value *ExecutionProvider) (routing.CandidatePlan, bool) {
+	if value == nil {
+		return routing.CandidatePlan{}, false
+	}
+	return value.Route.Candidate()
+}
+
+// ExecutionRuntimeConfig returns the extras, concurrency, and session-window
+// references used by provider runtime policy. The target must be nonnil;
+// nested values are borrowed, so callers keep them stable throughout policy
+// reads.
+func ExecutionRuntimeConfig(value *ExecutionProvider) *provider.RuntimeConfig {
+	v := &value.Record
+	return &provider.RuntimeConfig{Extra: v.Extra, Concurrency: v.Concurrency, SessionWindowStart: v.SessionWindowStart, SessionWindowEnd: v.SessionWindowEnd}
+}
+
+// ExecutionCompletionRecord borrows provider identity, credentials, extras and
+// the cost multiplier until completion capture builds the worker-owned snapshot.
+func ExecutionCompletionRecord(value *ExecutionProvider) *provider.Record {
+	if value == nil {
+		return nil
+	}
+	v := &value.Record
+	return &provider.Record{ID: v.ID, Name: v.Name, Platform: v.Platform, Type: v.Type, Credentials: v.Credentials, Extra: v.Extra, RateMultiplier: v.RateMultiplier}
+}
+
+// ExecutionTLSSelection reads the target's TLS enablement and direct profile,
+// then attaches the first router match when present. A nil target leaves
+// direct settings empty, and later router matches are ignored.
+func ExecutionTLSSelection(value *ExecutionProvider, routerMatch []egress.TLSFingerprintRouterMatchResult) egress.TLSSelection {
+	selection := egress.TLSSelection{}
+	if value != nil {
+		selection.Enabled = value.View().IsTLSFingerprintEnabled()
+		selection.DirectProfileID = value.View().GetTLSFingerprintProfileID()
+	}
+	if len(routerMatch) > 0 {
+		selection.RouterMatched = routerMatch[0].Matched
+		selection.RouterID = routerMatch[0].RouterID
+		selection.RouterProfileID = routerMatch[0].TLSFingerprintProfileID
+	}
+	return selection
+}

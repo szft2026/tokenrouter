@@ -1,0 +1,140 @@
+package requeststate
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/TokenFlux/TokenRouter/internal/protocol"
+)
+
+// TestIsClaudeCodeClient_Context reads default classification and then stores
+// true followed by false. The hint reader must expose each derived value for
+// client-specific execution decisions.
+func TestIsClaudeCodeClient_Context(t *testing.T) {
+	ctx := context.Background()
+
+	require.False(t, IsClaudeCodeClient(ctx))
+
+	ctx = SetClaudeCodeClient(ctx, true)
+	require.True(t, IsClaudeCodeClient(ctx))
+
+	ctx = SetClaudeCodeClient(ctx, false)
+	require.False(t, IsClaudeCodeClient(ctx))
+}
+
+// TestRequestMetadataWriteAndRead_NoBridge records thinking and sticky
+// observations through context helpers. Each reader must return the matching
+// value and true presence from the stored snapshot.
+func TestRequestMetadataWriteAndRead_NoBridge(t *testing.T) {
+	ctx := WithThinkingEnabled(context.Background(), true)
+	ctx = WithPrefetchedStickySession(ctx, 123, 456)
+	value, present := ThinkingEnabledFromContext(ctx)
+	require.True(t, value)
+	require.True(t, present)
+	id, present := PrefetchedStickyProviderIDFromContext(ctx)
+	require.Equal(t, int64(123), id)
+	require.True(t, present)
+	id, present = PrefetchedStickyGroupIDFromContext(ctx)
+	require.Equal(t, int64(456), id)
+	require.True(t, present)
+}
+
+// TestExecutionHintsSnapshotIsolation derives different thinking values and
+// mutates a returned snapshot. Context reads must retain their captured
+// parent/child values, while a new explicit snapshot stores the later mutation
+// independently.
+func TestExecutionHintsSnapshotIsolation(t *testing.T) {
+	parent := WithThinkingEnabled(context.Background(), true)
+	child := WithThinkingEnabled(parent, false)
+	value, present := ThinkingEnabledFromContext(child)
+	require.False(t, value)
+	require.True(t, present)
+	value, present = ThinkingEnabledFromContext(parent)
+	require.True(t, value)
+	require.True(t, present)
+	// Mutate a returned value to expose accidental snapshot aliasing; parent reads
+	// must retain their earlier thinking decision before this value is published elsewhere.
+	snapshot := ExecutionHintsFromContext(parent)
+	snapshot.ThinkingEnabled.Value = false
+	require.True(t, ExecutionHintsFromContext(parent).ThinkingEnabled.Value)
+	require.False(t, ExecutionHintsFromContext(WithExecutionHints(parent, snapshot)).ThinkingEnabled.Value)
+}
+
+// TestExecutionHintsMissingAndExplicitZero compares absent evidence with stored
+// zero sticky identifiers and nil contexts. Presence must survive explicit
+// zero, while unsupported nil derivation remains nil.
+func TestExecutionHintsMissingAndExplicitZero(t *testing.T) {
+	value, present := ThinkingEnabledFromContext(context.Background())
+	require.False(t, value)
+	require.False(t, present)
+	ctx := WithPrefetchedStickySession(context.Background(), 0, 0)
+	id, present := PrefetchedStickyGroupIDFromContext(ctx)
+	require.Zero(t, id)
+	require.True(t, present)
+	// Nil contexts return empty hints.
+	var missing context.Context
+	require.Zero(t, ExecutionHintsFromContext(missing))
+	require.Nil(t, WithThinkingEnabled(missing, true))
+}
+
+// TestOutOfBandClientModelAndStreamHints stores URL-derived client model,
+// group-mapped model, and explicit false streaming flags in derived execution
+// hints. Readers must return trimmed model names and preserve explicit false
+// stream presence without mutating the parent context.
+func TestOutOfBandClientModelAndStreamHints(t *testing.T) {
+	base := context.Background()
+	require.Empty(t, ClientModelFromContext(base))
+	require.Empty(t, MappedModelFromContext(base))
+	stream, present := ClientStreamFromContext(base)
+	require.False(t, stream)
+	require.False(t, present)
+
+	derived := WithClientModel(base, " gemini-2.5-pro ")
+	derived = WithMappedModel(derived, " claude-sonnet-4-5 ")
+	derived = WithClientStream(derived, false)
+
+	require.Equal(t, "gemini-2.5-pro", ClientModelFromContext(derived))
+	require.Equal(t, "claude-sonnet-4-5", MappedModelFromContext(derived))
+	stream, present = ClientStreamFromContext(derived)
+	require.False(t, stream)
+	require.True(t, present)
+
+	streamTrue := WithClientStream(derived, true)
+	stream, present = ClientStreamFromContext(streamTrue)
+	require.True(t, stream)
+	require.True(t, present)
+
+	require.Empty(t, ClientModelFromContext(base))
+}
+
+// TestClaudeCodeClientTypeAndBypassHints exercises surface-aware Claude Code
+// context setters, legacy boolean fallback, and internal restriction bypass.
+// Derived contexts must expose the exact client surface or clear both markers,
+// while parent contexts preserve their prior hints.
+func TestClaudeCodeClientTypeAndBypassHints(t *testing.T) {
+	base := context.Background()
+	require.False(t, IsClaudeCodeClient(base))
+	require.Empty(t, GetClaudeCodeClientType(base))
+	require.False(t, IsClaudeCodeRestrictionBypassed(base))
+
+	legacyCLI := SetClaudeCodeClient(base, true)
+	require.True(t, IsClaudeCodeClient(legacyCLI))
+	require.Equal(t, protocol.ClaudeCodeClientCLI, GetClaudeCodeClientType(legacyCLI))
+
+	desktopCtx := SetClaudeCodeClientType(legacyCLI, protocol.ClaudeCodeClientDesktop)
+	require.True(t, IsClaudeCodeClient(desktopCtx))
+	require.Equal(t, protocol.ClaudeCodeClientDesktop, GetClaudeCodeClientType(desktopCtx))
+	// Confirm that SetClaudeCodeClient(ctx, true) does not overwrite a stored surface.
+	preservedDesktop := SetClaudeCodeClient(desktopCtx, true)
+	require.Equal(t, protocol.ClaudeCodeClientDesktop, GetClaudeCodeClientType(preservedDesktop))
+
+	cleared := SetClaudeCodeClientType(desktopCtx, "")
+	require.False(t, IsClaudeCodeClient(cleared))
+	require.Empty(t, GetClaudeCodeClientType(cleared))
+
+	bypassed := WithClaudeCodeRestrictionBypass(base, true)
+	require.True(t, IsClaudeCodeRestrictionBypassed(bypassed))
+	require.False(t, IsClaudeCodeRestrictionBypassed(base))
+}

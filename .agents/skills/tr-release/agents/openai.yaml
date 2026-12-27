@@ -1,0 +1,4 @@
+interface:
+  display_name: "TR Release"
+  short_description: "Release changed SDKs and TokenRouter with bilingual notes"
+  default_prompt: "Use $tr-release to inspect and publish changed Go and Web SDKs as independent 0.x.y versions, then publish the specified TokenRouter version or the next patch release, with English release notes and a collapsed Chinese translation."

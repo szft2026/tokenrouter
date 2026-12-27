@@ -1,0 +1,4 @@
+interface:
+  display_name: "Project Doc"
+  short_description: "Read, maintain, and audit TokenRouter engineering docs and code anchors"
+  default_prompt: "Use $project-doc to route, maintain, or audit TokenRouter engineering documentation under docs/."

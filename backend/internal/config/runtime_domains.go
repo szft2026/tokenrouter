@@ -1,0 +1,754 @@
+package config
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+// runtime_domains.go defines PostgreSQL, Redis, billing, payment, Creative
+// Studio, Ops, usage, idempotency, model-catalog, and team configuration types,
+// connection-string builders, and read-only validators. Keeping storage pools,
+// background queues, and retention bounds together lets startup validation
+// verify cross-field invariants such as idle-versus-open pool caps and
+// deduplication-versus-usage-log retention windows.
+
+// DatabaseConfig configures database connections and their pool.
+// Pool limits control connection reuse and resource consumption.
+type DatabaseConfig struct {
+	Host     string `yaml:"host"`     // PostgreSQL server host text
+	Port     int    `yaml:"port"`     // PostgreSQL connection port number
+	User     string `yaml:"user"`     // PostgreSQL authentication username text
+	Password string `yaml:"password"` // PostgreSQL authentication secret text
+	DBName   string `yaml:"dbname"`   // target PostgreSQL database name
+	SSLMode  string `yaml:"sslmode"`  // libpq TLS mode text
+	// MaxOpenConns and MaxIdleConns bound one shared SQL pool. Startup validation
+	// requires a positive open capacity and keeps the nonnegative idle limit
+	// within that capacity before database/sql receives them.
+	MaxOpenConns int `yaml:"max_open_conns"` // open SQL connection capacity
+	MaxIdleConns int `yaml:"max_idle_conns"` // retained idle SQL connection limit
+	// ConnMaxLifetimeMinutes limits a connection's total lifetime in minutes.
+	ConnMaxLifetimeMinutes int `yaml:"conn_max_lifetime_minutes"`
+	// ConnMaxIdleTimeMinutes limits a connection's idle lifetime in minutes.
+	ConnMaxIdleTimeMinutes int `yaml:"conn_max_idle_time_minutes"`
+}
+
+// RedisConfig holds Redis credentials, pool limits, and configured socket
+// operation budgets.
+type RedisConfig struct {
+	Host     string `yaml:"host"`     // Redis server host text
+	Port     int    `yaml:"port"`     // Redis connection port number
+	Username string `yaml:"username"` // Redis authentication username text
+	Password string `yaml:"password"` // Redis authentication secret text
+	DB       int    `yaml:"db"`       // Redis logical database number
+	// connection establishment budget seconds
+	DialTimeoutSeconds int `yaml:"dial_timeout_seconds"`
+	// socket read operation seconds
+	ReadTimeoutSeconds int `yaml:"read_timeout_seconds"`
+	// socket write operation seconds
+	WriteTimeoutSeconds int `yaml:"write_timeout_seconds"`
+	// PoolSize and MinIdleConns configure one Redis connection pool. Startup
+	// validation requires positive capacity and keeps its nonnegative ready-idle
+	// minimum within that capacity before client construction.
+	PoolSize int `yaml:"pool_size"` // Redis connection pool capacity
+	// ready idle Redis connection minimum
+	MinIdleConns int `yaml:"min_idle_conns"`
+	// EnableTLS enables TLS connections.
+	EnableTLS bool `yaml:"enable_tls"`
+}
+
+// BillingConfig supplies pre-forwarding balance reserve and billing
+// circuit-breaker deployment settings.
+type BillingConfig struct {
+	BalanceCheckCircuitBreaker BillingBalanceCircuitBreakerConfig `yaml:"balance_check_circuit_breaker"` // billing balance check circuit breaker settings
+	// new-user billing rate multiplier
+	FallbackRateMultiplier float64 `yaml:"fallback_rate_multiplier"`
+	// GroupRateCacheTTLSeconds supplies the retained lifetime of user/group
+	// rate multipliers in seconds. Startup requires a positive value before the
+	// rate cache uses this process default.
+	GroupRateCacheTTLSeconds int `yaml:"group_rate_cache_ttl_seconds"`
+	// MinimumBalanceReserve is the conservative balance threshold before
+	// balance-funded forwarding.
+	// Zero requires only balance > 0.
+	MinimumBalanceReserve float64 `yaml:"minimum_balance_reserve"`
+}
+
+// BillingBalanceCircuitBreakerConfig bounds balance-check failures and admission during billing circuit recovery.
+type BillingBalanceCircuitBreakerConfig struct {
+	// billing circuit availability switch
+	Enabled bool `yaml:"enabled"`
+	// failure count opening the circuit
+	FailureThreshold int `yaml:"failure_threshold"`
+	// half-open probe admission count
+	HalfOpenRequests int `yaml:"half_open_requests"`
+	// open-circuit reset delay seconds
+	ResetTimeoutSeconds int `yaml:"reset_timeout_seconds"`
+}
+
+// PaymentConfig supplies the explicit signing input for payment-resume token construction.
+type PaymentConfig struct {
+	ResumeSigningKey string `yaml:"resume_signing_key"` // Explicit payment resume signing key.
+}
+
+// CreativeConfig supplies studio input limits and process defaults for its
+// worker queue.
+type CreativeConfig struct {
+	// default requested image size text
+	DefaultImageSize string `yaml:"default_image_size"`
+	// Enabled controls Creative Studio HTTP API availability.
+	Enabled bool `yaml:"enabled"`
+	// ExecuteTimeoutSeconds bounds one upstream execution attempt.
+	ExecuteTimeoutSeconds int `yaml:"execute_timeout_seconds"`
+	// MaxAssetBytes limits each uploaded source image or mask in bytes.
+	MaxAssetBytes int64 `yaml:"max_asset_bytes"`
+	// MaxExecuteAttempts limits attempted upstream executions after transient
+	// provider errors. The count includes the initial execution before any retry,
+	// and enabled startup validation requires a positive value.
+	MaxExecuteAttempts int `yaml:"max_execute_attempts"`
+	// MaxPromptChars limits prompt text by Unicode rune count in creative.Public
+	// validation, requiring a positive limit when Creative Studio is enabled.
+	MaxPromptChars int `yaml:"max_prompt_chars"`
+	// MaxTotalInputBytes limits the total input size of one task in bytes.
+	MaxTotalInputBytes int64           `yaml:"max_total_input_bytes"`
+	Queue              TaskQueueConfig `yaml:"queue"` // creative queue settings
+	// QueueWorkerEnabled enables the Creative Studio worker queue.
+	QueueWorkerEnabled bool `yaml:"queue_worker_enabled"`
+	// TransientTTLSeconds is the retention for input payloads and temporary output.
+	TransientTTLSeconds int `yaml:"transient_ttl_seconds"`
+}
+
+// TaskQueueConfig names Redis queues and bounds task locking, retries, and recovery timing.
+type TaskQueueConfig struct {
+	// Redis active-queue key name
+	ActiveKey string `yaml:"active_key"`
+	// ordinary requeue delay seconds
+	DefaultRequeueDelaySeconds int `yaml:"default_requeue_delay_seconds"`
+	// Redis delayed-queue key name
+	DelayedKey string `yaml:"delayed_key"`
+	// delayed-task mover batch count
+	DelayedMoveLimit int `yaml:"delayed_move_limit"`
+	// delayed-task mover interval seconds
+	DelayedMoverIntervalSeconds int `yaml:"delayed_mover_interval_seconds"`
+	// provider-error retry delay seconds
+	ErrorRetryDelaySeconds int `yaml:"error_retry_delay_seconds"`
+	// Redis active-task key prefix
+	InflightKeyPrefix string `yaml:"inflight_key_prefix"`
+	// active-task marker lifetime seconds
+	InflightTTLSeconds int `yaml:"inflight_ttl_seconds"`
+	// job-lock lifetime in seconds
+	JobLockTTLSeconds int `yaml:"job_lock_ttl_seconds"`
+	// occupied job-lock retry seconds
+	LockConflictDelaySeconds int `yaml:"lock_conflict_delay_seconds"`
+	// Redis job-lock key prefix
+	LockKeyPrefix string `yaml:"lock_key_prefix"`
+	// Redis ready-queue key name
+	ReadyKey string `yaml:"ready_key"`
+	// active-task recovery batch count
+	RecoverLimit int `yaml:"recover_limit"`
+	// active-task recovery interval seconds
+	RecoveryIntervalSeconds int `yaml:"recovery_interval_seconds"`
+	// active-task recovery threshold seconds
+	StaleActiveAfterSeconds int `yaml:"stale_active_after_seconds"`
+}
+
+// OpsConfig supplies deployment availability, cleanup, aggregation, and
+// collector cache defaults.
+type OpsConfig struct {
+	Aggregation OpsAggregationConfig `yaml:"aggregation"` // ops aggregation settings
+	Cleanup     OpsCleanupConfig     `yaml:"cleanup"`     // ops cleanup settings
+	// Enabled controls whether ops features should run.
+	//
+	// The database setting ops_monitoring_enabled controls runtime availability
+	// when this deployment-level switch is enabled.
+	Enabled bool `yaml:"enabled"`
+}
+
+// OpsCleanupConfig supplies the schedule, batch pacing, and retention of Ops
+// datasets.
+type OpsCleanupConfig struct {
+	Enabled   bool   `yaml:"enabled"`    // Ops cleanup job availability switch
+	Schedule  string `yaml:"schedule"`   // Ops cleanup cron expression
+	BatchSize int    `yaml:"batch_size"` // deleted rows per cleanup batch
+	// cleanup batch pause milliseconds
+	BatchPauseMS int `yaml:"batch_pause_ms"`
+
+	// ErrorLogRetentionDays, SystemLogRetentionDays, MinuteMetricsRetentionDays,
+	// and HourlyMetricsRetentionDays supply day windows for their corresponding
+	// cleanup datasets. They default to thirty days; the cleanup consumer
+	// interprets zero as clearing that target dataset.
+	// error log retention days
+	ErrorLogRetentionDays int `yaml:"error_log_retention_days"`
+	// system log retention days
+	SystemLogRetentionDays int `yaml:"system_log_retention_days"`
+	// minute metrics retention days
+	MinuteMetricsRetentionDays int `yaml:"minute_metrics_retention_days"`
+	// hourly metrics retention days
+	HourlyMetricsRetentionDays int `yaml:"hourly_metrics_retention_days"`
+}
+
+// OpsAggregationConfig supplies deployment availability for operational metrics
+// preaggregation jobs.
+type OpsAggregationConfig struct {
+	Enabled bool `yaml:"enabled"` // Ops aggregation job availability switch
+}
+
+// UsageConfig groups request-record queues, dashboard caches, aggregation, retention, cleanup, and export tasks.
+type UsageConfig struct {
+	Aggregation    UsageAggregationConfig   `yaml:"aggregation"`     // usage aggregation settings
+	CleanupTasks   UsageCleanupConfig       `yaml:"cleanup_tasks"`   // usage cleanup tasks settings
+	DashboardCache DashboardCacheConfig     `yaml:"dashboard_cache"` // usage dashboard cache settings
+	ExportTasks    UsageExportConfig        `yaml:"export_tasks"`    // usage export tasks settings
+	RecordQueue    GatewayUsageRecordConfig `yaml:"record_queue"`    // usage record queue settings
+	Retention      UsageRetentionConfig     `yaml:"retention"`       // usage retention settings
+}
+
+// UsageAggregationConfig sets background aggregation cadence, backfill limits, and aggregate retention periods.
+type UsageAggregationConfig struct {
+	// BackfillEnabled permits full backfills.
+	BackfillEnabled bool `yaml:"backfill_enabled"`
+	// BackfillMaxDays limits the time span of a backfill.
+	BackfillMaxDays int `yaml:"backfill_max_days"`
+	// daily aggregate retention days
+	DailyRetentionDays int `yaml:"daily_retention_days"`
+	// Enabled enables preaggregation jobs.
+	Enabled bool `yaml:"enabled"`
+	// hourly aggregate retention days
+	HourlyRetentionDays int `yaml:"hourly_retention_days"`
+	// aggregate refresh interval seconds
+	IntervalSeconds int `yaml:"interval_seconds"`
+	LookbackSeconds int `yaml:"lookback_seconds"` // recent data lookback seconds
+}
+
+// UsageCleanupConfig supplies background cleanup range, batching, polling, and
+// execution budgets.
+type UsageCleanupConfig struct {
+	// Enabled enables the cleanup executor.
+	Enabled bool `yaml:"enabled"`
+	// MaxRangeDays limits the time span of one cleanup task.
+	MaxRangeDays int `yaml:"max_range_days"`
+	// BatchSize limits rows deleted per batch.
+	BatchSize int `yaml:"batch_size"`
+	// cleanup task polling interval seconds
+	WorkerIntervalSeconds int `yaml:"worker_interval_seconds"`
+	// cleanup task execution budget seconds
+	TaskTimeoutSeconds int `yaml:"task_timeout_seconds"`
+}
+
+// UsageExportConfig supplies background CSV export storage, retention, active-task
+// quotas, cursor batching, worker concurrency, polling, and execution budgets.
+type UsageExportConfig struct {
+	// Enabled enables background usage export task creation and worker execution.
+	Enabled bool `yaml:"enabled"`
+	// Dir selects the local directory holding generated CSV artifacts; normalization
+	// derives <DATA_DIR or storage.dir or ./data>/exports/usage when omitted.
+	Dir string `yaml:"dir"`
+	// RetentionHours sets how long completed CSV artifacts stay downloadable before expiration cleanup.
+	RetentionHours int `yaml:"retention_hours"`
+	// MaxActivePerUser and MaxActivePerAdmin cap concurrent pending or running export
+	// tasks per regular user and per administrator respectively.
+	MaxActivePerUser  int `yaml:"max_active_per_user"`  // per-user active task cap
+	MaxActivePerAdmin int `yaml:"max_active_per_admin"` // per-admin active task cap
+	// BatchSize limits usage log rows scanned per keyset cursor batch.
+	BatchSize int `yaml:"batch_size"`
+	// WorkerConcurrency sets the number of background export workers in the process.
+	WorkerConcurrency int `yaml:"worker_concurrency"`
+	// export worker sweep interval seconds
+	WorkerIntervalSeconds int `yaml:"worker_interval_seconds"`
+	// export task execution budget seconds
+	TaskTimeoutSeconds int `yaml:"task_timeout_seconds"`
+}
+
+// UsageRetentionConfig supplies independent retention periods for usage logs and billing deduplication.
+type UsageRetentionConfig struct {
+	// billing deduplication retention days
+	BillingDedupDays int `yaml:"billing_dedup_days"`
+	// LogsDays and UsageBillingDedupDays retain raw usage and billing
+	// deduplication records in days. Startup validation keeps deduplication
+	// retention at least as long as raw-record retention when both are positive,
+	// including disabled aggregation settings.
+	LogsDays int `yaml:"logs_days"` // raw usage record retention days
+}
+
+// DashboardCacheConfig supplies Redis statistics freshness, total retention,
+// and refresh timeout settings.
+type DashboardCacheConfig struct {
+	// Enabled enables dashboard caching.
+	Enabled bool `yaml:"enabled"`
+	// KeyPrefix isolates Redis keys across deployments.
+	KeyPrefix string `yaml:"key_prefix"`
+	// StatsFreshTTLSeconds and StatsTTLSeconds separate the fresh period from
+	// total Redis retention. Enabled startup validation requires positive values
+	// and bounds freshness by total lifetime, allowing retained statistics to
+	// outlive their fresh period.
+	// statistics freshness duration seconds
+	StatsFreshTTLSeconds int `yaml:"stats_fresh_ttl_seconds"`
+	// total statistics retention seconds
+	StatsTTLSeconds int `yaml:"stats_ttl_seconds"`
+	// background refresh budget seconds
+	StatsRefreshTimeoutSeconds int `yaml:"stats_refresh_timeout_seconds"`
+}
+
+// IdempotencyConfig supplies record lifetimes, observation mode, and
+// coordinator maintenance limits.
+type IdempotencyConfig struct {
+	// CleanupBatchSize limits the records removed in one cleanup batch.
+	CleanupBatchSize int `yaml:"cleanup_batch_size"`
+	// expired-record cleanup interval seconds
+	CleanupIntervalSeconds int `yaml:"cleanup_interval_seconds"`
+	// ordinary write record retention seconds
+	DefaultTTLSeconds int `yaml:"default_ttl_seconds"`
+	// failed-operation retry delay seconds
+	FailedRetryBackoffSeconds int `yaml:"failed_retry_backoff_seconds"`
+	// MaxStoredResponseBytes limits persisted response bodies in bytes.
+	MaxStoredResponseBytes int `yaml:"max_stored_response_bytes"`
+	// ObserveOnly permits a missing request key even for commands requiring one.
+	// Present keys still use the coordinator; false allows those command
+	// requirements to reject missing keys.
+	ObserveOnly bool `yaml:"observe_only"`
+	// processing record lock timeout seconds
+	ProcessingTimeoutSeconds int `yaml:"processing_timeout_seconds"`
+	// system operation record retention seconds
+	SystemOperationTTLSeconds int `yaml:"system_operation_ttl_seconds"`
+}
+
+// ModelCatalogConfig selects remote catalog data, custom supplements, and periodic source checks.
+type ModelCatalogConfig struct {
+	// Model price and attribute catalog URL in models.dev format.
+	CatalogURL string `yaml:"catalog_url"`
+	// Catalog and local-file check interval, in minutes.
+	CheckIntervalMinutes int `yaml:"check_interval_minutes"`
+	// SupplementFile names the optional custom supplement used alongside catalog and
+	// embedded data. Empty text skips that custom source, and normalization
+	// migrates only missing recognized packaged paths in memory.
+	SupplementFile string `yaml:"supplement_file"`
+}
+
+// TeamConfig sets the default availability and limits of team features.
+type TeamConfig struct {
+	// initial team membership limit
+	DefaultMaxMembers int  `yaml:"default_max_members"`
+	Enabled           bool `yaml:"enabled"` // deployment team availability flag
+	// user team creation availability flag
+	SelfServiceEnabled bool `yaml:"self_service_enabled"`
+}
+
+// UserDefaultsConfig supplies fallback concurrency and balance for administrator-managed user grants.
+type UserDefaultsConfig struct {
+	// new-user initial balance amount
+	Balance float64 `yaml:"balance"`
+	// new-user concurrent request limit
+	Concurrency int `yaml:"concurrency"`
+}
+
+// RequestLogConfig sets retention in days for request summaries.
+type RequestLogConfig struct {
+	RetentionDays int `yaml:"retention_days"` // request summary retention days
+}
+
+// EscapeLibpqValue formats value for a libpq keyword/value connection string.
+// Plain non-empty tokens without whitespace, single quotes, or backslashes are
+// returned unchanged; all other values are single-quoted with backslashes and
+// single quotes escaped per libpq rules.
+func EscapeLibpqValue(value string) string {
+	if value != "" && !strings.ContainsAny(value, " \t\n\r\f\v'\\") {
+		return value
+	}
+	escaped := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value)
+	return "'" + escaped + "'"
+}
+
+// DSNWithTimezone formats the libpq keyword settings with the supplied
+// timezone, using Asia/Shanghai for empty tz. Empty password is omitted, and
+// each field value is escaped via EscapeLibpqValue.
+func (d *DatabaseConfig) DSNWithTimezone(tz string) string {
+	if tz == "" {
+		tz = "Asia/Shanghai"
+	}
+	// Omit empty password so libpq relies on its default authentication settings.
+	if d.Password == "" {
+		return fmt.Sprintf(
+			"host=%s port=%d user=%s dbname=%s sslmode=%s TimeZone=%s",
+			EscapeLibpqValue(d.Host),
+			d.Port,
+			EscapeLibpqValue(d.User),
+			EscapeLibpqValue(d.DBName),
+			EscapeLibpqValue(d.SSLMode),
+			EscapeLibpqValue(tz),
+		)
+	}
+	return fmt.Sprintf(
+		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s TimeZone=%s",
+		EscapeLibpqValue(d.Host),
+		d.Port,
+		EscapeLibpqValue(d.User),
+		EscapeLibpqValue(d.Password),
+		EscapeLibpqValue(d.DBName),
+		EscapeLibpqValue(d.SSLMode),
+		EscapeLibpqValue(tz),
+	)
+}
+
+// Address formats the nonnil Redis settings as host text followed by a colon
+// and port. The host is retained as supplied without IPv6 bracketing, so
+// callers provide address spelling accepted by the client.
+func (r *RedisConfig) Address() string {
+	return fmt.Sprintf("%s:%d", r.Host, r.Port)
+}
+
+// normalize trims the configured export directory and derives a fallback path under
+// DATA_DIR, storage.dir, or ./data when omitted. Explicit directory values retain
+// precedence and no filesystem probes or directory creations happen during load.
+func (e *UsageExportConfig) normalize(dataDir string) {
+	e.Dir = strings.TrimSpace(e.Dir)
+	if e.Dir == "" {
+		e.Dir = filepath.Join(ResolveDataDir(dataDir), "exports", "usage")
+	}
+}
+
+// validate checks numeric bounds on usage export task settings. Enabled execution
+// requires positive retention, active-task caps, batch size, worker concurrency,
+// sweep interval, and task timeout; disabled execution rejects negative values.
+func (e UsageExportConfig) validate() error {
+	if e.Enabled {
+		if e.RetentionHours <= 0 {
+			return fmt.Errorf("usage.export_tasks.retention_hours must be positive")
+		}
+		if e.MaxActivePerUser <= 0 {
+			return fmt.Errorf("usage.export_tasks.max_active_per_user must be positive")
+		}
+		if e.MaxActivePerAdmin <= 0 {
+			return fmt.Errorf("usage.export_tasks.max_active_per_admin must be positive")
+		}
+		if e.BatchSize <= 0 {
+			return fmt.Errorf("usage.export_tasks.batch_size must be positive")
+		}
+		if e.WorkerConcurrency <= 0 {
+			return fmt.Errorf("usage.export_tasks.worker_concurrency must be positive")
+		}
+		if e.WorkerIntervalSeconds <= 0 {
+			return fmt.Errorf("usage.export_tasks.worker_interval_seconds must be positive")
+		}
+		if e.TaskTimeoutSeconds <= 0 {
+			return fmt.Errorf("usage.export_tasks.task_timeout_seconds must be positive")
+		}
+		return nil
+	}
+	if e.RetentionHours < 0 {
+		return fmt.Errorf("usage.export_tasks.retention_hours must be non-negative")
+	}
+	if e.MaxActivePerUser < 0 {
+		return fmt.Errorf("usage.export_tasks.max_active_per_user must be non-negative")
+	}
+	if e.MaxActivePerAdmin < 0 {
+		return fmt.Errorf("usage.export_tasks.max_active_per_admin must be non-negative")
+	}
+	if e.BatchSize < 0 {
+		return fmt.Errorf("usage.export_tasks.batch_size must be non-negative")
+	}
+	if e.WorkerConcurrency < 0 {
+		return fmt.Errorf("usage.export_tasks.worker_concurrency must be non-negative")
+	}
+	if e.WorkerIntervalSeconds < 0 {
+		return fmt.Errorf("usage.export_tasks.worker_interval_seconds must be non-negative")
+	}
+	if e.TaskTimeoutSeconds < 0 {
+		return fmt.Errorf("usage.export_tasks.task_timeout_seconds must be non-negative")
+	}
+	return nil
+}
+
+// validateRequestLog checks non-negative request summary retention days.
+func (c *Config) validateRequestLog() error {
+	if c.RequestLog.RetentionDays < 0 {
+		return fmt.Errorf("request_log.retention_days must be non-negative")
+	}
+	return nil
+}
+
+// validateRuntimeDomains checks billing, database, Redis, Creative Studio,
+// usage cache/aggregation/cleanup/export, and idempotency settings in startup
+// order.
+func (c *Config) validateRuntimeDomains() error {
+	if c.Billing.BalanceCheckCircuitBreaker.Enabled {
+		if c.Billing.BalanceCheckCircuitBreaker.FailureThreshold <= 0 {
+			return fmt.Errorf("billing.balance_check_circuit_breaker.failure_threshold must be positive")
+		}
+		if c.Billing.BalanceCheckCircuitBreaker.ResetTimeoutSeconds <= 0 {
+			return fmt.Errorf("billing.balance_check_circuit_breaker.reset_timeout_seconds must be positive")
+		}
+		if c.Billing.BalanceCheckCircuitBreaker.HalfOpenRequests <= 0 {
+			return fmt.Errorf("billing.balance_check_circuit_breaker.half_open_requests must be positive")
+		}
+	}
+	if c.Billing.MinimumBalanceReserve < 0 {
+		return fmt.Errorf("billing.minimum_balance_reserve must be non-negative")
+	}
+	if c.Database.MaxOpenConns <= 0 {
+		return fmt.Errorf("database.max_open_conns must be positive")
+	}
+	if c.Database.MaxIdleConns < 0 {
+		return fmt.Errorf("database.max_idle_conns must be non-negative")
+	}
+	// Idle connections belong to the open pool. Keep their retained maximum within
+	// its total capacity before configuring the shared SQL pool for application
+	// storage.
+	if c.Database.MaxIdleConns > c.Database.MaxOpenConns {
+		return fmt.Errorf("database.max_idle_conns cannot exceed database.max_open_conns")
+	}
+	if c.Database.ConnMaxLifetimeMinutes < 0 {
+		return fmt.Errorf("database.conn_max_lifetime_minutes must be non-negative")
+	}
+	if c.Database.ConnMaxIdleTimeMinutes < 0 {
+		return fmt.Errorf("database.conn_max_idle_time_minutes must be non-negative")
+	}
+	if c.Redis.DialTimeoutSeconds <= 0 {
+		return fmt.Errorf("redis.dial_timeout_seconds must be positive")
+	}
+	if c.Redis.ReadTimeoutSeconds <= 0 {
+		return fmt.Errorf("redis.read_timeout_seconds must be positive")
+	}
+	if c.Redis.WriteTimeoutSeconds <= 0 {
+		return fmt.Errorf("redis.write_timeout_seconds must be positive")
+	}
+	if c.Redis.PoolSize <= 0 {
+		return fmt.Errorf("redis.pool_size must be positive")
+	}
+	if c.Redis.MinIdleConns < 0 {
+		return fmt.Errorf("redis.min_idle_conns must be non-negative")
+	}
+	// The ready idle minimum is part of the Redis pool. Bound that minimum by
+	// configured capacity before the client creates or replenishes its idle
+	// connections.
+	if c.Redis.MinIdleConns > c.Redis.PoolSize {
+		return fmt.Errorf("redis.min_idle_conns cannot exceed redis.pool_size")
+	}
+	// Creative input limits are checked when its API is enabled, while queue
+	// requirements are checked by their separate flag. Keep total input capacity
+	// at least large enough for one allowed asset.
+	if c.Creative.Enabled {
+		if c.Creative.TransientTTLSeconds <= 0 {
+			return fmt.Errorf("creative.transient_ttl_seconds must be positive")
+		}
+		if c.Creative.MaxAssetBytes <= 0 {
+			return fmt.Errorf("creative.max_asset_bytes must be positive")
+		}
+		if c.Creative.MaxTotalInputBytes <= 0 {
+			return fmt.Errorf("creative.max_total_input_bytes must be positive")
+		}
+		if c.Creative.MaxTotalInputBytes < c.Creative.MaxAssetBytes {
+			return fmt.Errorf("creative.max_total_input_bytes cannot be smaller than creative.max_asset_bytes")
+		}
+		if c.Creative.MaxPromptChars <= 0 {
+			return fmt.Errorf("creative.max_prompt_chars must be positive")
+		}
+	}
+	if c.Creative.QueueWorkerEnabled {
+		if strings.TrimSpace(c.Creative.Queue.ReadyKey) == "" {
+			return fmt.Errorf("creative.queue.ready_key must not be empty")
+		}
+		if strings.TrimSpace(c.Creative.Queue.DelayedKey) == "" {
+			return fmt.Errorf("creative.queue.delayed_key must not be empty")
+		}
+		if strings.TrimSpace(c.Creative.Queue.ActiveKey) == "" {
+			return fmt.Errorf("creative.queue.active_key must not be empty")
+		}
+		if strings.TrimSpace(c.Creative.Queue.InflightKeyPrefix) == "" {
+			return fmt.Errorf("creative.queue.inflight_key_prefix must not be empty")
+		}
+		if strings.TrimSpace(c.Creative.Queue.LockKeyPrefix) == "" {
+			return fmt.Errorf("creative.queue.lock_key_prefix must not be empty")
+		}
+		if c.Creative.Queue.InflightTTLSeconds <= 0 {
+			return fmt.Errorf("creative.queue.inflight_ttl_seconds must be positive")
+		}
+		if c.Creative.Queue.JobLockTTLSeconds <= 0 {
+			return fmt.Errorf("creative.queue.job_lock_ttl_seconds must be positive")
+		}
+		if c.Creative.Queue.StaleActiveAfterSeconds <= 0 {
+			return fmt.Errorf("creative.queue.stale_active_after_seconds must be positive")
+		}
+		if c.Creative.Queue.DelayedMoveLimit <= 0 {
+			return fmt.Errorf("creative.queue.delayed_move_limit must be positive")
+		}
+		if c.Creative.Queue.RecoverLimit <= 0 {
+			return fmt.Errorf("creative.queue.recover_limit must be positive")
+		}
+	}
+	if c.Creative.Enabled {
+		if c.Creative.ExecuteTimeoutSeconds <= 0 {
+			return fmt.Errorf("creative.execute_timeout_seconds must be positive")
+		}
+		if c.Creative.MaxExecuteAttempts < 1 {
+			return fmt.Errorf("creative.max_execute_attempts must be at least 1")
+		}
+	}
+	// Enabled dashboard caching needs positive lifetimes and a refresh budget.
+	// Keep freshness within total Redis lifetime; disabled settings can be zero
+	// but retain nonnegative checks below.
+	if c.Usage.DashboardCache.Enabled {
+		if c.Usage.DashboardCache.StatsFreshTTLSeconds <= 0 {
+			return fmt.Errorf("usage.dashboard_cache.stats_fresh_ttl_seconds must be positive")
+		}
+		if c.Usage.DashboardCache.StatsTTLSeconds <= 0 {
+			return fmt.Errorf("usage.dashboard_cache.stats_ttl_seconds must be positive")
+		}
+		if c.Usage.DashboardCache.StatsRefreshTimeoutSeconds <= 0 {
+			return fmt.Errorf("usage.dashboard_cache.stats_refresh_timeout_seconds must be positive")
+		}
+		if c.Usage.DashboardCache.StatsFreshTTLSeconds > c.Usage.DashboardCache.StatsTTLSeconds {
+			return fmt.Errorf("usage.dashboard_cache.stats_fresh_ttl_seconds must be <= usage.dashboard_cache.stats_ttl_seconds")
+		}
+	} else {
+		if c.Usage.DashboardCache.StatsFreshTTLSeconds < 0 {
+			return fmt.Errorf("usage.dashboard_cache.stats_fresh_ttl_seconds must be non-negative")
+		}
+		if c.Usage.DashboardCache.StatsTTLSeconds < 0 {
+			return fmt.Errorf("usage.dashboard_cache.stats_ttl_seconds must be non-negative")
+		}
+		if c.Usage.DashboardCache.StatsRefreshTimeoutSeconds < 0 {
+			return fmt.Errorf("usage.dashboard_cache.stats_refresh_timeout_seconds must be non-negative")
+		}
+	}
+	// Enabled aggregation needs positive retained datasets, and billing
+	// deduplication must survive at least as long as raw usage records. Inactive
+	// settings retain nonnegative and paired-retention checks below.
+	if c.Usage.Aggregation.Enabled {
+		if c.Usage.Aggregation.IntervalSeconds <= 0 {
+			return fmt.Errorf("usage.aggregation.interval_seconds must be positive")
+		}
+		if c.Usage.Aggregation.LookbackSeconds < 0 {
+			return fmt.Errorf("usage.aggregation.lookback_seconds must be non-negative")
+		}
+		if c.Usage.Aggregation.BackfillMaxDays < 0 {
+			return fmt.Errorf("usage.aggregation.backfill_max_days must be non-negative")
+		}
+		if c.Usage.Aggregation.BackfillEnabled && c.Usage.Aggregation.BackfillMaxDays == 0 {
+			return fmt.Errorf("usage.aggregation.backfill_max_days must be positive")
+		}
+		if c.Usage.Retention.LogsDays <= 0 {
+			return fmt.Errorf("usage.retention.logs_days must be positive")
+		}
+		if c.Usage.Retention.BillingDedupDays <= 0 {
+			return fmt.Errorf("usage.retention.billing_dedup_days must be positive")
+		}
+		if c.Usage.Retention.BillingDedupDays < c.Usage.Retention.LogsDays {
+			return fmt.Errorf("usage.retention.billing_dedup_days must be greater than or equal to usage_logs_days")
+		}
+		if c.Usage.Aggregation.HourlyRetentionDays <= 0 {
+			return fmt.Errorf("usage.aggregation.hourly_retention_days must be positive")
+		}
+		if c.Usage.Aggregation.DailyRetentionDays <= 0 {
+			return fmt.Errorf("usage.aggregation.daily_retention_days must be positive")
+		}
+	} else {
+		if c.Usage.Aggregation.IntervalSeconds < 0 {
+			return fmt.Errorf("usage.aggregation.interval_seconds must be non-negative")
+		}
+		if c.Usage.Aggregation.LookbackSeconds < 0 {
+			return fmt.Errorf("usage.aggregation.lookback_seconds must be non-negative")
+		}
+		if c.Usage.Aggregation.BackfillMaxDays < 0 {
+			return fmt.Errorf("usage.aggregation.backfill_max_days must be non-negative")
+		}
+		if c.Usage.Retention.LogsDays < 0 {
+			return fmt.Errorf("usage.retention.logs_days must be non-negative")
+		}
+		if c.Usage.Retention.BillingDedupDays < 0 {
+			return fmt.Errorf("usage.retention.billing_dedup_days must be non-negative")
+		}
+		if c.Usage.Retention.BillingDedupDays > 0 &&
+			c.Usage.Retention.LogsDays > 0 &&
+			c.Usage.Retention.BillingDedupDays < c.Usage.Retention.LogsDays {
+			return fmt.Errorf("usage.retention.billing_dedup_days must be greater than or equal to usage_logs_days")
+		}
+		if c.Usage.Aggregation.HourlyRetentionDays < 0 {
+			return fmt.Errorf("usage.aggregation.hourly_retention_days must be non-negative")
+		}
+		if c.Usage.Aggregation.DailyRetentionDays < 0 {
+			return fmt.Errorf("usage.aggregation.daily_retention_days must be non-negative")
+		}
+	}
+	if c.Usage.CleanupTasks.Enabled {
+		if c.Usage.CleanupTasks.MaxRangeDays <= 0 {
+			return fmt.Errorf("usage.cleanup_tasks.max_range_days must be positive")
+		}
+		if c.Usage.CleanupTasks.BatchSize <= 0 {
+			return fmt.Errorf("usage.cleanup_tasks.batch_size must be positive")
+		}
+		if c.Usage.CleanupTasks.WorkerIntervalSeconds <= 0 {
+			return fmt.Errorf("usage.cleanup_tasks.worker_interval_seconds must be positive")
+		}
+		if c.Usage.CleanupTasks.TaskTimeoutSeconds <= 0 {
+			return fmt.Errorf("usage.cleanup_tasks.task_timeout_seconds must be positive")
+		}
+	} else {
+		if c.Usage.CleanupTasks.MaxRangeDays < 0 {
+			return fmt.Errorf("usage.cleanup_tasks.max_range_days must be non-negative")
+		}
+		if c.Usage.CleanupTasks.BatchSize < 0 {
+			return fmt.Errorf("usage.cleanup_tasks.batch_size must be non-negative")
+		}
+		if c.Usage.CleanupTasks.WorkerIntervalSeconds < 0 {
+			return fmt.Errorf("usage.cleanup_tasks.worker_interval_seconds must be non-negative")
+		}
+		if c.Usage.CleanupTasks.TaskTimeoutSeconds < 0 {
+			return fmt.Errorf("usage.cleanup_tasks.task_timeout_seconds must be non-negative")
+		}
+	}
+	if err := c.Usage.ExportTasks.validate(); err != nil {
+		return err
+	}
+	if c.Idempotency.DefaultTTLSeconds <= 0 {
+		return fmt.Errorf("idempotency.default_ttl_seconds must be positive")
+	}
+	if c.Idempotency.SystemOperationTTLSeconds <= 0 {
+		return fmt.Errorf("idempotency.system_operation_ttl_seconds must be positive")
+	}
+	if c.Idempotency.ProcessingTimeoutSeconds <= 0 {
+		return fmt.Errorf("idempotency.processing_timeout_seconds must be positive")
+	}
+	if c.Idempotency.FailedRetryBackoffSeconds <= 0 {
+		return fmt.Errorf("idempotency.failed_retry_backoff_seconds must be positive")
+	}
+	if c.Idempotency.MaxStoredResponseBytes <= 0 {
+		return fmt.Errorf("idempotency.max_stored_response_bytes must be positive")
+	}
+	if c.Idempotency.CleanupIntervalSeconds <= 0 {
+		return fmt.Errorf("idempotency.cleanup_interval_seconds must be positive")
+	}
+	if c.Idempotency.CleanupBatchSize <= 0 {
+		return fmt.Errorf("idempotency.cleanup_batch_size must be positive")
+	}
+	return nil
+}
+
+// validateOpsCleanup checks Ops dataset retention bounds, cleanup schedule
+// presence, batch size, and batch pause limits.
+func (c *Config) validateOpsCleanup() error {
+	if c.Ops.Cleanup.ErrorLogRetentionDays < 0 {
+		return fmt.Errorf("ops.cleanup.error_log_retention_days must be non-negative")
+	}
+	if c.Ops.Cleanup.SystemLogRetentionDays < 0 {
+		return fmt.Errorf("ops.cleanup.system_log_retention_days must be non-negative")
+	}
+	if c.Ops.Cleanup.MinuteMetricsRetentionDays < 0 {
+		return fmt.Errorf("ops.cleanup.minute_metrics_retention_days must be non-negative")
+	}
+	if c.Ops.Cleanup.HourlyMetricsRetentionDays < 0 {
+		return fmt.Errorf("ops.cleanup.hourly_metrics_retention_days must be non-negative")
+	}
+	if c.Ops.Cleanup.Enabled && strings.TrimSpace(c.Ops.Cleanup.Schedule) == "" {
+		return fmt.Errorf("ops.cleanup.schedule is required when ops.cleanup.enabled=true")
+	}
+	// Ops cleanup deletes bounded row batches when a dataset has a positive
+	// retention window.
+	if c.Ops.Cleanup.BatchSize < 100 || c.Ops.Cleanup.BatchSize > 5000 {
+		return fmt.Errorf("ops.cleanup.batch_size must be between 100 and 5000")
+	}
+	// The pause paces successive deletion batches in milliseconds during
+	// retained-data cleanup.
+	if c.Ops.Cleanup.BatchPauseMS < 1 || c.Ops.Cleanup.BatchPauseMS > 2000 {
+		return fmt.Errorf("ops.cleanup.batch_pause_ms must be between 1 and 2000")
+	}
+	return nil
+}

@@ -1,0 +1,61 @@
+# =============================================================================
+# TokenRouter Dockerfile for GoReleaser
+# =============================================================================
+# This Dockerfile is used by GoReleaser to build Docker images.
+# It only packages the pre-built binary, no compilation needed.
+# =============================================================================
+
+ARG ALPINE_IMAGE=alpine:3.21
+ARG POSTGRES_IMAGE=postgres:18-alpine
+
+FROM ${POSTGRES_IMAGE} AS pg-client
+
+FROM ${ALPINE_IMAGE}
+
+LABEL maintainer="TokenFlux <github.com/TokenFlux>"
+LABEL description="TokenRouter - AI API Gateway Platform"
+LABEL org.opencontainers.image.source="https://github.com/TokenFlux/TokenRouter"
+
+# Install runtime dependencies
+RUN apk add --no-cache \
+    ca-certificates \
+    tzdata \
+    su-exec \
+    libpq \
+    zstd-libs \
+    lz4-libs \
+    krb5-libs \
+    libldap \
+    libedit \
+    && rm -rf /var/cache/apk/*
+
+# Copy pg_dump and psql from a version-matched PostgreSQL image so backup and
+# restore work in the runtime container without requiring Docker socket access.
+COPY --from=pg-client /usr/local/bin/pg_dump /usr/local/bin/pg_dump
+COPY --from=pg-client /usr/local/bin/psql /usr/local/bin/psql
+COPY --from=pg-client /usr/local/lib/libpq.so.5* /usr/local/lib/
+
+# Create non-root user
+RUN addgroup -g 1000 tokenrouter && \
+    adduser -u 1000 -G tokenrouter -s /bin/sh -D tokenrouter
+
+WORKDIR /app
+
+# The updater stages and renames files beside the resolved executable. Keep
+# /app, the public launch paths and the privileged entrypoint root-owned.
+RUN mkdir -p /app/bin /app/data && \
+    chown tokenrouter:tokenrouter /app/bin /app/data && \
+    ln -s /app/bin/tokenrouter /app/tokenrouter && \
+    ln -s /app/tokenrouter /app/sub2api
+
+COPY --chmod=0755 tokenrouter /app/bin/tokenrouter
+COPY --chmod=0755 deploy/docker-entrypoint.sh /app/docker-entrypoint.sh
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
+    CMD wget -q -T 5 -O /dev/null http://localhost:${SERVER_PORT:-8080}/health || exit 1
+
+# Run the application (entrypoint fixes /app/data ownership then execs as tokenrouter)
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
+CMD ["/app/tokenrouter"]

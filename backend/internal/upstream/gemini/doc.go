@@ -1,0 +1,17 @@
+// Package gemini exchanges Gemini generation and image payloads for native and
+// compatible client protocols. Provider callers supply credential snapshots,
+// endpoint policy, and request transport; executors own final body closing and
+// return independent usage, semantic-output, model, and timing observations.
+//
+// Reading entry points:
+//   - execute.go: Executes the selected protocol and collects output observations.
+//   - request.go: Builds request plans, authentication, and upstream payloads.
+//   - response.go: Parses Gemini responses and writes output events.
+//
+// File groups:
+//   - exchange*.go: Native Gemini and IR-converted exchanges and retry coordination.
+//   - response*.go: Native and IR-converted response reads, protocol output, and completion state.
+//   - request.go and url.go: Request construction and validated model URLs.
+//   - images.go, image_observation.go: Image generation, decoding, and output counts.
+//   - quota_observation.go, retry_rules.go: Quota signals and retry conditions.
+package gemini

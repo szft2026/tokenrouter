@@ -1,0 +1,89 @@
+package payment
+
+import (
+	"testing"
+)
+
+// TestPaymentDocumentFromOrderPrefersHostedInvoiceURL supplies hosted
+// and PDF invoice links together. It checks hosted-link trimming and
+// precedence, invoice type, retained PDF link, and the copied invoice
+// ID and status.
+func TestPaymentDocumentFromOrderPrefersHostedInvoiceURL(t *testing.T) {
+	t.Parallel()
+
+	invoiceID := "in_hosted"
+	hostedURL := " https://stripe.example/invoice/hosted "
+	pdfURL := "https://stripe.example/invoice/hosted.pdf"
+	status := "paid"
+	doc := PaymentDocumentFromOrder(&Order{
+		PaymentInvoiceID:     &invoiceID,
+		PaymentInvoiceURL:    &hostedURL,
+		PaymentInvoicePdfURL: &pdfURL,
+		PaymentInvoiceStatus: &status,
+	})
+
+	if doc == nil {
+		t.Fatal("expected invoice document, got nil")
+		return
+	}
+	if doc.Type != "invoice" {
+		t.Fatalf("type = %q, want invoice", doc.Type)
+	}
+	if doc.URL != "https://stripe.example/invoice/hosted" {
+		t.Fatalf("url = %q, want trimmed hosted url", doc.URL)
+	}
+	if doc.HostedInvoiceURL != "https://stripe.example/invoice/hosted" {
+		t.Fatalf("hosted invoice url = %q", doc.HostedInvoiceURL)
+	}
+	if doc.InvoicePDF != "https://stripe.example/invoice/hosted.pdf" {
+		t.Fatalf("invoice pdf = %q", doc.InvoicePDF)
+	}
+	if doc.InvoiceID != "in_hosted" {
+		t.Fatalf("invoice id = %q", doc.InvoiceID)
+	}
+	if doc.InvoiceStatus != "paid" {
+		t.Fatalf("invoice status = %q", doc.InvoiceStatus)
+	}
+}
+
+// TestPaymentDocumentFromOrderFallsBackToPDFURL supplies only a padded
+// PDF link. It checks the trimmed PDF as the primary URL and PDF field,
+// with an empty hosted-link field.
+func TestPaymentDocumentFromOrderFallsBackToPDFURL(t *testing.T) {
+	t.Parallel()
+
+	pdfURL := " https://stripe.example/invoice/fallback.pdf "
+	doc := PaymentDocumentFromOrder(&Order{
+		PaymentInvoicePdfURL: &pdfURL,
+	})
+
+	if doc == nil {
+		t.Fatal("expected invoice document, got nil")
+		return
+	}
+	if doc.URL != "https://stripe.example/invoice/fallback.pdf" {
+		t.Fatalf("url = %q, want trimmed pdf url", doc.URL)
+	}
+	if doc.HostedInvoiceURL != "" {
+		t.Fatalf("hosted invoice url = %q, want empty", doc.HostedInvoiceURL)
+	}
+	if doc.InvoicePDF != "https://stripe.example/invoice/fallback.pdf" {
+		t.Fatalf("invoice pdf = %q", doc.InvoicePDF)
+	}
+}
+
+// TestPaymentDocumentFromOrderReturnsNilWithoutLinks supplies an
+// invoice ID without document URLs and a nil order. It requires both
+// inputs to return nil instead of a document containing no openable
+// link.
+func TestPaymentDocumentFromOrderReturnsNilWithoutLinks(t *testing.T) {
+	t.Parallel()
+
+	invoiceID := "in_without_links"
+	if doc := PaymentDocumentFromOrder(&Order{PaymentInvoiceID: &invoiceID}); doc != nil {
+		t.Fatalf("expected nil document, got %#v", doc)
+	}
+	if doc := PaymentDocumentFromOrder(nil); doc != nil {
+		t.Fatalf("expected nil document for nil order, got %#v", doc)
+	}
+}

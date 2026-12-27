@@ -1,0 +1,619 @@
+package ops
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/TokenFlux/TokenRouter/internal/infra/lease"
+	logger "github.com/TokenFlux/TokenRouter/internal/infra/telemetry/logging"
+	"github.com/TokenFlux/TokenRouter/internal/pkg/logredact"
+	"github.com/TokenFlux/TokenRouter/internal/scheduler"
+)
+
+// metrics_collector.go collects and persists periodic system metrics under
+// monitoring and leadership controls.
+// System metrics combine the previous complete UTC minute of request records
+// with host and connection observations made during collection. Those reads
+// occur separately, so one stored row can contain values observed at different
+// moments. Missing optional queue or Redis pool observations stay null, while
+// successful observations can report zero.
+//
+// A collector has one permanent start/stop lifecycle and waits for its loop
+// during shutdown. Each attempt checks the monitoring setting, then selects
+// Redis leadership with database advisory fallback when Redis is absent or
+// returns an error. These lock mechanisms have separate ownership. Metric
+// insertion precedes a separate best-effort heartbeat
+// write; neither leadership nor heartbeat persistence makes a minute an
+// exactly-once transaction.
+
+// These names, delays, and budgets govern collector scheduling, leader
+// ownership, and separate job-heartbeat persistence attempts.
+const (
+	opsMetricsCollectorJobName     = "ops_metrics_collector" // heartbeat job identifier
+	opsMetricsCollectorMinInterval = 60 * time.Second        // minimum post-collection delay
+	opsMetricsCollectorMaxInterval = 1 * time.Hour           // maximum post-collection delay
+
+	opsMetricsCollectorTimeout = 10 * time.Second // collection context lifetime
+
+	opsMetricsCollectorLeaderLockKey = "ops:metrics:collector:leader" // shared leadership key
+	opsMetricsCollectorLeaderLockTTL = 90 * time.Second               // unrenewed Redis lease lifetime
+
+	opsMetricsCollectorHeartbeatTimeout = 2 * time.Second // independent heartbeat context lifetime
+)
+
+// opsSchedulableProviderLoadRepository supplies the optional dedicated
+// provider-load listing used by the collector.
+type opsSchedulableProviderLoadRepository interface {
+	// ListSchedulableProviderLoads returns schedulable provider IDs and their load
+	// limits. The collector prefers this method when available and forwards its
+	// result to the concurrency reader; errors omit the queue-depth observation.
+	ListSchedulableProviderLoads(ctx context.Context) ([]scheduler.ProviderWithConcurrency, error)
+}
+
+// OpsMetricsCollector owns periodic system-metric collection and its permanent
+// shutdown state.
+type OpsMetricsCollector struct {
+	lifecycle opsLifecycle // start, cancellation, and bounded shutdown join
+	// opsRepo receives metric rows and job heartbeats. collectOnce skips attempts
+	// when this dependency is absent.
+	opsRepo    MetricsCollectorRepository // metric and heartbeat writer
+	opsService *OpsService                // optional shared Ops service for cached monitoring status
+	// settingRepo supplies interval and monitoring settings. An absent reader
+	// selects the minimum interval and permits monitoring.
+	settingRepo SettingValueReader // runtime collector settings reader
+	// cfg is retained from construction. A nonnil Options with Ops.Enabled false
+	// suppresses collection before querying settings or leadership.
+	cfg *Options // process Ops switch source
+
+	// providerRepo and concurrencyService jointly supply queue depth. Either
+	// dependency being absent leaves that metric null while other system metrics
+	// can still be written.
+	providerRepo       ProviderLoadSource // schedulable provider listing source
+	concurrencyService ConcurrencyReader  // provider queue-depth batch reader
+
+	// db supplies request aggregates and advisory locking. An absent source
+	// suppresses collection even when host sampling is available.
+	db MetricsSource // historical metric query source
+	// redisClient owns primary lease acquisition and release. When it is absent
+	// or errors, leadership falls back to the database advisory lock on db.
+	redisClient LeaderLeaseCache // Redis leadership lease adapter
+	instanceID  string           // per-collector lease owner identity
+
+	// observer supplies live measurements after leadership succeeds. Collection
+	// requires a nonnil sampler whose returned system stats remain nonnil on
+	// error.
+	observer HostSampler // live host and dependency sampler
+
+	// skipLogMu protects skipLogAt across skipped attempts. The last emitted
+	// diagnostic time decides whether another leadership failure can log within
+	// the next minute.
+	skipLogMu sync.Mutex // skip diagnostic state mutex
+	skipLogAt time.Time  // latest emitted skip diagnostic time
+}
+
+// NewOpsMetricsCollector retains the supplied query, persistence, leadership,
+// settings, and observation dependencies and assigns a fresh lease-owner ID.
+// Call Start after dependencies are ready; construction leaves the loop and
+// stop channel inactive. A running collection requires a HostSampler that
+// returns nonnil system stats even when reporting a sampling error.
+func NewOpsMetricsCollector(
+	opsRepo MetricsCollectorRepository,
+	settingRepo SettingValueReader,
+	providerRepo ProviderLoadSource,
+	concurrencyService ConcurrencyReader,
+	db MetricsSource,
+	redisClient LeaderLeaseCache,
+	cfg *Options,
+	observer HostSampler,
+) *OpsMetricsCollector {
+	return &OpsMetricsCollector{
+		opsRepo:            opsRepo,
+		settingRepo:        settingRepo,
+		cfg:                cfg,
+		providerRepo:       providerRepo,
+		concurrencyService: concurrencyService,
+		db:                 db,
+		redisClient:        redisClient,
+		instanceID:         uuid.NewString(),
+		observer:           observer,
+	}
+}
+
+// SetOpsService attaches the shared OpsService so monitoring-enabled checks use
+// its cached runtime snapshot instead of issuing uncached settings queries.
+// Call before Start.
+func (c *OpsMetricsCollector) SetOpsService(opsService *OpsService) {
+	if c == nil {
+		return
+	}
+	c.opsService = opsService
+}
+
+// Start admits one collection loop once unless Stop has already closed
+// lifecycle admission. A nil receiver is ignored; nil ctx selects
+// context.Background. Collection attempts derive their timeout from ctx.
+// @project-doc docs/operations/ops_monitoring_and_alerting.md#ops_signal_pipeline
+func (c *OpsMetricsCollector) Start(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	c.lifecycle.start(ctx, func(runCtx context.Context, wg *sync.WaitGroup) {
+		wg.Go(func() { c.run(runCtx) })
+	})
+}
+
+// Stop permanently prevents another Start, cancels the collector lifecycle
+// context, and waits for the admitted collection loop to finish or for ctx to
+// expire. Nil receiver succeeds; nil ctx waits without a caller deadline.
+func (c *OpsMetricsCollector) Stop(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	return c.lifecycle.stop(ctx)
+}
+
+// run performs an initial collection, then waits for the configured delay after
+// each completed attempt until runCtx is canceled.
+func (c *OpsMetricsCollector) run(runCtx context.Context) {
+	if runCtx.Err() != nil {
+		return
+	}
+	c.collectOnce()
+
+	for {
+		if runCtx.Err() != nil {
+			return
+		}
+		interval := c.getInterval()
+		if runCtx.Err() != nil {
+			return
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-runCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			if runCtx.Err() != nil {
+				return
+			}
+			c.collectOnce()
+		}
+	}
+}
+
+// getInterval reads the current collection delay in seconds and returns a
+// duration between one minute and one hour. An absent settings reader, failed
+// read, blank value, or failed integer parse selects the minimum delay.
+//
+// Successfully parsed numbers are clamped, so negative and zero values also
+// produce the minimum. The settings read has an independent background-derived
+// context; a collection's context and a closed stop channel do not cancel this
+// read. run consults the setting before each timer.
+func (c *OpsMetricsCollector) getInterval() time.Duration {
+	interval := opsMetricsCollectorMinInterval
+
+	if c.settingRepo == nil {
+		return interval
+	}
+
+	// Derive the settings lookup from the collector lifecycle context so Stop
+	// cancels blocked reads promptly.
+	ctx, cancel := context.WithTimeout(c.lifecycle.context(), 2*time.Second)
+	defer cancel()
+
+	raw, err := c.settingRepo.GetValue(ctx, SettingKeyOpsMetricsIntervalSeconds)
+	if err != nil {
+		// A failed settings read uses the minimum delay, keeping the collector
+		// scheduled while the runtime setting is unavailable.
+		return interval
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return interval
+	}
+
+	seconds, err := strconv.Atoi(raw)
+	if err != nil {
+		// Unparseable text uses the same minimum delay as an absent interval instead
+		// of interrupting the background loop.
+		return interval
+	}
+	// Clamp parsed seconds before duration conversion so valid out-of-range
+	// settings cannot select a delay outside the collector's scheduling limits.
+	if seconds < int(opsMetricsCollectorMinInterval.Seconds()) {
+		seconds = int(opsMetricsCollectorMinInterval.Seconds())
+	}
+	if seconds > int(opsMetricsCollectorMaxInterval.Seconds()) {
+		seconds = int(opsMetricsCollectorMaxInterval.Seconds())
+	}
+	// Convert configured seconds into the timer's duration unit.
+	return time.Duration(seconds) * time.Second
+}
+
+// collectOnce attempts one metric row when Ops, monitoring, and required
+// persistence/query dependencies allow it. Leadership refusal and disabled
+// collection return before writing a heartbeat.
+//
+// After leadership succeeds, the row attempt runs within a background-derived
+// collection context. Its start and finish times describe collection and
+// insertion, excluding setting reads, lock acquisition, heartbeat writing, and
+// release. A separate background-derived context writes the outcome even after
+// collection expires. Heartbeat failures are ignored, so a successful row can
+// coexist with an older job status; deferred leadership release runs after
+// outcome handling.
+func (c *OpsMetricsCollector) collectOnce() {
+	if c == nil {
+		return
+	}
+	if c.cfg != nil && !c.cfg.Ops.Enabled {
+		return
+	}
+	if c.opsRepo == nil {
+		return
+	}
+	if c.db == nil {
+		return
+	}
+
+	// Derive the attempt timeout from the collector lifecycle context so Stop
+	// cancels in-flight queries instead of waiting for the full budget.
+	ctx, cancel := context.WithTimeout(c.lifecycle.context(), opsMetricsCollectorTimeout)
+	defer cancel()
+
+	if !isOpsMonitoringEnabled(ctx, c.cfg, c.opsService, c.settingRepo) {
+		return
+	}
+
+	release, ok := acquireOpsLeaderLock(ctx, c.redisClient, c.db, opsMetricsCollectorLeaderLockKey, c.instanceID, opsMetricsCollectorLeaderLockTTL, lease.Options{
+		Policy: lease.FallbackAdvisory,
+	})
+	if !ok {
+		c.maybeLogSkip()
+		return
+	}
+	// Keep the acquired release callback until metric insertion and heartbeat
+	// handling finish; a Redis lease can still expire independently during that
+	// work.
+	if release != nil {
+		defer release()
+	}
+
+	startedAt := time.Now().UTC()
+	err := c.collectAndPersist(ctx)
+	finishedAt := time.Now().UTC()
+
+	// Record collection and insertion time in milliseconds for the heartbeat.
+	// Setting reads and leadership acquisition preceded this measured interval.
+	durationMs := finishedAt.Sub(startedAt).Milliseconds()
+	dur := durationMs
+	runAt := startedAt
+
+	if err != nil {
+		// Bound the persisted diagnostic to 2048 bytes with UTF-8 prefix truncation;
+		// the log still receives the complete collection error.
+		msg := logredact.TruncateUTF8(err.Error(), 2048)
+		errAt := finishedAt
+		// Record the failed attempt using an independent context after collection
+		// ends. A heartbeat error is suppressed and leaves prior job state possible.
+		hbCtx, hbCancel := context.WithTimeout(context.Background(), opsMetricsCollectorHeartbeatTimeout)
+		defer hbCancel()
+		_ = c.opsRepo.UpsertJobHeartbeat(hbCtx, &OpsUpsertJobHeartbeatInput{
+			JobName:        opsMetricsCollectorJobName,
+			LastRunAt:      &runAt,
+			LastErrorAt:    &errAt,
+			LastError:      &msg,
+			LastDurationMs: &dur,
+		})
+		logger.LegacyPrintf("service.ops_metrics", "[OpsMetricsCollector] collect failed: %v", err)
+		return
+	}
+
+	successAt := finishedAt
+	// Write success after the metric insert with a separate context; heartbeat
+	// failure cannot undo the inserted row and is ignored.
+	hbCtx, hbCancel := context.WithTimeout(context.Background(), opsMetricsCollectorHeartbeatTimeout)
+	defer hbCancel()
+	_ = c.opsRepo.UpsertJobHeartbeat(hbCtx, &OpsUpsertJobHeartbeatInput{
+		JobName:        opsMetricsCollectorJobName,
+		LastRunAt:      &runAt,
+		LastSuccessAt:  &successAt,
+		LastDurationMs: &dur,
+	})
+}
+
+// collectAndPersist queries the previous complete UTC minute and inserts its
+// request counts, rates, latency, and live system observations. A nil context
+// uses Background, and any required request query failure stops the attempt
+// before insertion.
+//
+// Host sampling errors are logged while its nonnil result remains usable.
+// Health checks, pool reads, SQL aggregates, and queue sampling happen
+// sequentially with separate observation times. Redis pool and queue
+// availability determine null versus observed-zero fields. QPS includes
+// usage observations and final client errors, while TPS uses consumed tokens over
+// the full minute; both are rounded to one decimal place.
+func (c *OpsMetricsCollector) collectAndPersist(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Query the last closed minute so both request counts and their per-second
+	// denominators describe the same complete historical window.
+	now := time.Now().UTC()
+	windowEnd := now.Truncate(time.Minute)
+	windowStart := windowEnd.Add(-1 * time.Minute)
+
+	sys, err := c.observer.CollectSystemStats(ctx)
+	if err != nil {
+		// Keep the sampler's available fields when host observation fails;
+		// HostSampler requires a nonnil result because insertion reads that result
+		// below.
+		logger.LegacyPrintf("service.ops_metrics", "[OpsMetricsCollector] system stats error: %v", err)
+	}
+
+	dbOK := c.observer.CheckDB(ctx)
+	redisOK := c.observer.CheckRedis(ctx)
+	active, idle := c.observer.DbPoolStats()
+	redisTotal, redisIdle, redisStatsOK := c.observer.RedisPoolStats()
+
+	successCount, tokenConsumed, err := c.db.QueryUsageCounts(ctx, windowStart, windowEnd)
+	if err != nil {
+		return fmt.Errorf("query usage counts: %w", err)
+	}
+
+	duration, ttft, err := c.db.QueryUsageLatency(ctx, windowStart, windowEnd)
+	if err != nil {
+		return fmt.Errorf("query usage latency: %w", err)
+	}
+
+	ignoredStatusCodes := resolveOpsIgnoredStatusCodesFromRepo(ctx, c.settingRepo)
+	errorTotal, businessLimited, errorSLA, upstreamExcl, upstream429, upstream529, err := c.db.QueryErrorCounts(ctx, windowStart, windowEnd, ignoredStatusCodes)
+	if err != nil {
+		return fmt.Errorf("query error counts: %w", err)
+	}
+
+	providerSwitchCount, err := c.db.QueryProviderSwitchCount(ctx, windowStart, windowEnd)
+	if err != nil {
+		return fmt.Errorf("query provider switch counts: %w", err)
+	}
+
+	windowSeconds := windowEnd.Sub(windowStart).Seconds()
+	// Use a minute denominator for an unusable window length.
+	if windowSeconds <= 0 {
+		windowSeconds = 60
+	}
+	requestTotal := successCount + errorTotal
+	// Divide totals by elapsed window seconds, including idle seconds. QPS
+	// combines usage observations with final errors; TPS uses all counted consumed
+	// tokens.
+	qps := float64(requestTotal) / windowSeconds
+	tps := float64(tokenConsumed) / windowSeconds
+
+	goroutines := c.observer.GoroutineCount()
+	concurrencyQueueDepth := c.collectConcurrencyQueueDepth(ctx)
+
+	input := &OpsInsertSystemMetricsInput{
+		CreatedAt:     windowEnd,
+		WindowMinutes: 1,
+
+		SuccessCount:         successCount,
+		ErrorCountTotal:      errorTotal,
+		BusinessLimitedCount: businessLimited,
+		ErrorCountSLA:        errorSLA,
+
+		UpstreamErrorCountExcl429529: upstreamExcl,
+		Upstream429Count:             upstream429,
+		Upstream529Count:             upstream529,
+
+		TokenConsumed:       tokenConsumed,
+		ProviderSwitchCount: providerSwitchCount,
+		QPS:                 float64Ptr(RoundTo1DP(qps)),
+		TPS:                 float64Ptr(RoundTo1DP(tps)),
+
+		DurationP50Ms: duration.P50,
+		DurationP90Ms: duration.P90,
+		DurationP95Ms: duration.P95,
+		DurationP99Ms: duration.P99,
+		DurationAvgMs: duration.Avg,
+		DurationMaxMs: duration.Max,
+
+		TTFTP50Ms: ttft.P50,
+		TTFTP90Ms: ttft.P90,
+		TTFTP95Ms: ttft.P95,
+		TTFTP99Ms: ttft.P99,
+		TTFTAvgMs: ttft.Avg,
+		TTFTMaxMs: ttft.Max,
+
+		CPUUsagePercent:    sys.CpuUsagePercent,
+		MemoryUsedMB:       sys.MemoryUsedMB,
+		MemoryTotalMB:      sys.MemoryTotalMB,
+		MemoryUsagePercent: sys.MemoryUsagePercent,
+		DiskUsedMB:         sys.DiskUsedMB,
+		DiskTotalMB:        sys.DiskTotalMB,
+		DiskUsagePercent:   sys.DiskUsagePercent,
+
+		DBOK:    boolPtr(dbOK),
+		RedisOK: boolPtr(redisOK),
+
+		// Keep unavailable Redis pool counts null while successful reads can report
+		// zero; both fields use the same availability flag.
+		RedisConnTotal: func() *int {
+			if !redisStatsOK {
+				return nil
+			}
+			return intPtr(redisTotal)
+		}(),
+		RedisConnIdle: func() *int {
+			if !redisStatsOK {
+				return nil
+			}
+			return intPtr(redisIdle)
+		}(),
+
+		DBConnActive:          intPtr(active),
+		DBConnIdle:            intPtr(idle),
+		GoroutineCount:        intPtr(goroutines),
+		ConcurrencyQueueDepth: concurrencyQueueDepth,
+	}
+
+	// Persist the assembled observation after required queries succeed. Job
+	// outcome recording occurs later in collectOnce as a separate write.
+	return c.opsRepo.InsertSystemMetrics(ctx, input)
+}
+
+// collectConcurrencyQueueDepth returns the sum of positive waiting counts, or
+// nil when required readers are absent or either query fails. An empty provider
+// list or a successful batch with no positive counts returns an observed zero.
+//
+// The child context requests a two-second sampling budget. Readers can
+// implement their own cancellation behavior: scheduler.ConcurrencyService can
+// reuse cached results or detach a batch fetch into its own context. Every
+// returned load-map entry contributes regardless of its key. The accumulated
+// int64 is clamped before conversion to int, although that final clamp does not
+// prevent overflow during addition.
+func (c *OpsMetricsCollector) collectConcurrencyQueueDepth(parentCtx context.Context) *int {
+	if c == nil || c.providerRepo == nil || c.concurrencyService == nil {
+		return nil
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
+	// Request a short child context for optional queue sampling. The scheduler
+	// reader may use cached data or an independently budgeted fetch.
+	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
+	defer cancel()
+
+	providerLoads, err := c.listSchedulableProviderLoads(ctx)
+	// Provider-list failure makes queue depth unavailable, so return nil while the
+	// collector can still persist its other observations.
+	if err != nil {
+		return nil
+	}
+	if len(providerLoads) == 0 {
+		zero := 0
+		return &zero
+	}
+
+	// Read all provider loads in one batch after a successful listing; this
+	// optional sample does not change the historical request window.
+	loadMap, err := c.concurrencyService.GetProvidersLoadBatch(ctx, providerLoads)
+	// A failed load batch also leaves queue depth null, keeping query failure
+	// distinct from a measured empty queue.
+	if err != nil {
+		return nil
+	}
+
+	var total int64
+	for _, info := range loadMap {
+		if info == nil || info.WaitingCount <= 0 {
+			continue
+		}
+		total += int64(info.WaitingCount)
+	}
+	// Clamp a negative aggregate before storing queue depth; this catches negative
+	// wrapped totals but does not make the additions overflow-safe.
+	if total < 0 {
+		total = 0
+	}
+
+	// Cap the aggregate at the native int's maximum before narrowing it for the
+	// metric DTO.
+	maxInt := int64(^uint(0) >> 1)
+	if total > maxInt {
+		total = maxInt
+	}
+	v := int(total)
+	return &v
+}
+
+// listSchedulableProviderLoads prefers the optional dedicated load listing and
+// otherwise derives a fresh slice from provider observations. A dedicated
+// listing error is returned directly and does not trigger an observation-list
+// retry.
+//
+// The observation path skips nonpositive IDs and copies each positive ID with
+// its EffectiveLoadFactor, which is the already resolved LoadFactor on
+// ProviderObservation. The dedicated path forwards its rows as supplied. This
+// distinction lets the collector use a smaller listing while retaining the load
+// limits consumed by the concurrency reader.
+func (c *OpsMetricsCollector) listSchedulableProviderLoads(ctx context.Context) ([]scheduler.ProviderWithConcurrency, error) {
+	if repo, ok := c.providerRepo.(opsSchedulableProviderLoadRepository); ok {
+		return repo.ListSchedulableProviderLoads(ctx)
+	}
+
+	// Readers lacking the dedicated capability use provider observations; copying
+	// their resolved load factors keeps queue sampling aligned with supplied
+	// scheduler limits.
+	providers, err := c.providerRepo.ListSchedulable(ctx)
+	if err != nil {
+		return nil, err
+	}
+	loads := make([]scheduler.ProviderWithConcurrency, 0, len(providers))
+	for _, provider := range providers {
+		if provider.ID <= 0 {
+			continue
+		}
+		loads = append(loads, scheduler.ProviderWithConcurrency{
+			ID:             provider.ID,
+			MaxConcurrency: provider.EffectiveLoadFactor(),
+		})
+	}
+	return loads, nil
+}
+
+// maybeLogSkip emits at most one leadership-skip diagnostic per minute for this
+// collector. It requires a nonnil receiver and serializes the time check,
+// timestamp update, and logging under skipLogMu.
+//
+// The first skip emits immediately. A recent timestamp suppresses another
+// message until the elapsed interval reaches one minute. Callers use this
+// diagnostic for both Redis contention and failed advisory acquisition, so its fixed message
+// does not establish which locking condition occurred. It has no effect on
+// heartbeat persistence.
+func (c *OpsMetricsCollector) maybeLogSkip() {
+	// Serialize checking and recording the diagnostic time so overlapping skipped
+	// attempts cannot each emit within the same minute.
+	c.skipLogMu.Lock()
+	defer c.skipLogMu.Unlock()
+
+	now := time.Now()
+	if !c.skipLogAt.IsZero() && now.Sub(c.skipLogAt) < time.Minute {
+		return
+	}
+	c.skipLogAt = now
+	logger.LegacyPrintf("service.ops_metrics", "[OpsMetricsCollector] leader lock held by another instance; skipping")
+}
+
+// float64Ptr returns a pointer to a copy of v.
+func float64Ptr(v float64) *float64 {
+	out := v
+	return &out
+}
+
+// intPtr returns a pointer to a copy of v.
+func intPtr(v int) *int {
+	out := v
+	return &out
+}
+
+// boolPtr returns a pointer to a copy of v.
+func boolPtr(v bool) *bool {
+	out := v
+	return &out
+}
+
+// RoundTo1DP rounds a floating-point metric to one decimal place using
+// math.Round.
+func RoundTo1DP(v float64) float64 {
+	// Scale before rounding and restore the original metric unit.
+	return math.Round(v*10) / 10
+}

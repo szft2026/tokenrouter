@@ -1,0 +1,371 @@
+import { shallowMount, enableAutoUnmount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
+import postcss from 'postcss'
+import ts from 'typescript'
+import {
+  applyTokens,
+  attribute,
+  classes,
+  cssRules,
+  declarations,
+  directive,
+  nodes,
+  parseScript,
+  parseVue,
+  readSource,
+  variableInitializer,
+} from '@/__tests__/helpers/sourceSyntax'
+import AppSidebar from '../AppSidebar.vue'
+import type { PluginUI } from '@/api/plugins.types'
+
+// AppSidebar.spec.ts exercises navigation visibility, width selection, and
+// scroll restoration using mounted sidebar instances. Styles and the parent
+// layout are checked through parsed rules and template elements because jsdom
+// does not compile Tailwind utilities or calculate responsive page geometry.
+
+// state supplies independent navigation fixtures and inert settings fetches for each mounted sidebar.
+const state = vi.hoisted(() => ({
+  plugins: [] as PluginUI[], // Accepted plugin contribution fixtures.
+  isAdmin: false, // Administrator navigation fixture switch.
+  collapsed: false, // Sidebar width fixture switch.
+  scrollTop: 0, // Remembered navigation scroll offset.
+  settings: {} as Record<string, boolean>, // Public navigation feature flags.
+  publicSettingsLoaded: true, // Whether public settings snapshot is loaded.
+  closeMobile: vi.fn(), // Shared mobile-drawer close observation.
+}))
+vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ path: '/dashboard', fullPath: '/dashboard' }) }))
+vi.mock('@/stores/plugins', () => ({ usePluginsStore: () => ({ plugins: state.plugins }) }))
+vi.mock('@/stores/app', () => ({
+  useAppStore: () => ({
+    sidebarCollapsed: state.collapsed,
+    mobileOpen: true,
+    cachedPublicSettings: state.settings,
+    // publicSettingsLoaded reports whether the fixture public settings have finished loading.
+    get publicSettingsLoaded() {
+      return state.publicSettingsLoaded
+    },
+    // sidebarScrollTop reads the remembered offset from the current navigation fixture.
+    get sidebarScrollTop() {
+      return state.scrollTop
+    },
+    // sidebarScrollTop records the component's saved offset for later fixture assertions.
+    set sidebarScrollTop(value: number) {
+      state.scrollTop = value
+    },
+    setMobileOpen: state.closeMobile,
+  }),
+}))
+
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => ({ isAdmin: state.isAdmin }),
+}))
+
+vi.mock('@/stores/onboarding', () => ({
+  useOnboardingStore: () => ({ isCurrentStep: () => false }),
+}))
+
+vi.mock('@/stores/adminSettings', () => ({
+  useAdminSettingsStore: () => ({
+    customMenuItems: [],
+    paymentEnabled: false,
+    opsMonitoringEnabled: false,
+    fetch: vi.fn(),
+  }),
+}))
+enableAutoUnmount(afterEach)
+beforeEach(() => {
+  state.plugins = []
+  state.isAdmin = false
+  state.collapsed = false
+  state.scrollTop = 0
+  state.settings = {}
+  state.publicSettingsLoaded = true
+  state.closeMobile.mockClear()
+})
+
+// Parsed production sources expose stylesheet ownership and parent layout structure to these assertions.
+const sidebar = parseVue('components/layout/AppSidebar.vue')
+const layout = parseVue('components/layout/AppLayout.vue')
+const styles = postcss.parse(readSource('style.css'))
+
+// mountSidebar keeps navigation slot contents visible and replaces routing with inert link stubs.
+function mountSidebar() {
+  return shallowMount(AppSidebar, {
+    global: { renderStubDefaultSlot: true, stubs: { RouterLink: true } },
+  })
+}
+
+describe('AppSidebar layout controls', () => {
+  // Selecting a different administrator page can unmount the current sidebar before
+  // its route watcher runs. The click must close shared mobile state immediately.
+  it('closes the mobile drawer when selecting the MCP management route', async () => {
+    state.isAdmin = true
+    const wrapper = mountSidebar()
+    await nextTick()
+    await wrapper.get('[to="/admin/mcp"]').trigger('click')
+    expect(state.closeMobile).toHaveBeenCalledWith(false)
+  })
+  // Expanded and collapsed sidebars use the shared width tokens. The content
+  // column references the corresponding margin tokens so the two widths agree.
+  it.each([false, true])('uses shared widths when collapsed=%s', (collapsed) => {
+    state.collapsed = collapsed
+    const wrapper = mountSidebar()
+    expect(wrapper.get('aside').classes()).toContain(
+      collapsed ? 'w-[var(--sidebar-w-collapsed)]' : 'w-[var(--sidebar-w)]',
+    )
+    const column = layout.elements.find((element) => classes(element).includes('duration-layout'))!
+    const binding = parseScript(`const binding = ${directive(column, 'bind', 'class')}`)
+    expect(nodes(binding, ts.isStringLiteral).map((node) => node.text)).toEqual(
+      expect.arrayContaining(['lg:ml-[var(--sidebar-w-collapsed)]', 'lg:ml-[var(--sidebar-w)]']),
+    )
+    expect(cssRules(styles, '.sidebar').flatMap((rule) => declarations(rule, 'width'))).toContain(
+      'var(--sidebar-w)',
+    )
+    expect(
+      sidebar.elements.some((element) =>
+        ['toggleTheme', 'toggleSidebar'].includes(directive(element, 'on', 'click') ?? ''),
+      ),
+    ).toBe(false)
+  })
+
+  // Sidebar branding stays in the global header, where it shares the fixed
+  // header layer. No sidebar element should introduce a decorative glow class.
+  it('keeps branding and outer glows out of the sidebar', () => {
+    expect(sidebar.elements.flatMap(classes)).not.toContain('sidebar-header')
+    expect(sidebar.elements.flatMap(classes)).not.toContain('sidebar-brand')
+    expect(sidebar.elements.flatMap(classes)).not.toContain('shadow-glow')
+    const tags = layout.elements.map((element) => element.tag)
+    expect(tags.indexOf('AppHeader')).toBeGreaterThanOrEqual(0)
+    expect(tags.indexOf('AppSidebar')).toBeGreaterThan(tags.indexOf('AppHeader'))
+  })
+
+  // The mobile scrim begins below the fixed header, and content scrolls under
+  // its higher layer. The overlay uses the shared fade transition's timing rules.
+  it('keeps the mobile overlay and content below the header', () => {
+    const overlay = sidebar.elements.find((element) =>
+      classes(element).includes('z-sidebar-overlay'),
+    )!
+    expect(classes(overlay)).toEqual(
+      expect.arrayContaining([
+        'fixed',
+        'inset-x-0',
+        'bottom-0',
+        'top-[var(--header-h)]',
+        'bg-[var(--overlay-bg)]',
+        'lg:hidden',
+      ]),
+    )
+    expect(classes(overlay)).not.toContain('inset-0')
+    const transition = sidebar.elements.find((element) => element.tag === 'MotionTransition')!
+    expect(attribute(transition, 'name')).toBe('fade')
+    expect(transition.children).toContain(overlay)
+    const column = layout.elements.find((element) => classes(element).includes('duration-layout'))!
+    expect(classes(column)).toEqual(
+      expect.arrayContaining([
+        'relative',
+        'z-10',
+        'flex',
+        'min-w-0',
+        'flex-col',
+        'pt-[var(--header-h)]',
+        'transition-[margin-left]',
+      ]),
+    )
+    expect(layout.elements.flatMap(classes)).not.toContain('lg:z-50')
+    const branches = nodes(variableInitializer(layout.script, 'columnClass'), ts.isIfStatement)
+    const lockedBranch = branches.find((branch) =>
+      nodes(branch.thenStatement, ts.isStringLiteral).some(
+        (node) => node.text === 'h-full min-h-0',
+      ),
+    )
+    expect(lockedBranch).toBeDefined()
+    if (!lockedBranch || !ts.isBinaryExpression(lockedBranch.expression))
+      throw new Error('Missing combined locked-height condition')
+    expect(lockedBranch.expression.operatorToken.kind).toBe(ts.SyntaxKind.BarBarToken)
+    expect(nodes(lockedBranch.expression, ts.isIdentifier).map((node) => node.text)).toEqual(
+      expect.arrayContaining(['fullViewport', 'value', 'props', 'fitViewport']),
+    )
+    expect(nodes(lockedBranch.expression, ts.isStringLiteral).map((node) => node.text)).toContain(
+      'all',
+    )
+    expect(
+      cssRules(styles, '.fade-enter-active').flatMap((rule) => declarations(rule, 'transition')),
+    ).toContain('opacity var(--motion-fast) var(--motion-ease)')
+    expect(
+      cssRules(styles, '.fade-leave-active').flatMap((rule) => declarations(rule, 'transition')),
+    ).toContain('opacity var(--motion-exit) var(--motion-ease-exit)')
+  })
+
+  // Route changes remount navigation, so saved scroll position must reach the
+  // real nav element. Unmounting records the user's latest offset for restoration.
+  it('restores and saves the navigation scroll offset', async () => {
+    state.scrollTop = 120
+    const wrapper = mountSidebar()
+    await nextTick()
+    expect(wrapper.get('nav.sidebar-nav').element.scrollTop).toBe(120)
+    wrapper.get('nav.sidebar-nav').element.scrollTop = 260
+    wrapper.unmount()
+    expect(state.scrollTop).toBe(260)
+  })
+})
+
+describe('AppSidebar styling', () => {
+  // Navigation labels use the semantic UI-chrome ink token in both themes. The light-only
+  // compatibility bridge maps muted gray-500 text onto the secondary ink variable.
+  it('uses semantic chrome ink labels and the light-only secondary ink bridge', () => {
+    const tokens = cssRules(styles, '.sidebar-link').flatMap(applyTokens)
+    expect(tokens).toEqual(expect.arrayContaining(['text-ink-ui']))
+    // check-ui-allow: negative regression assertion checks retired token absence
+    expect(tokens).not.toContain('text-primary-900/75')
+    const lightBridgeColors: string[] = []
+    styles.walkRules((rule) => {
+      if (rule.selector.trim() === ':where(html:not(.dark)) .text-gray-500') {
+        lightBridgeColors.push(...declarations(rule, 'color'))
+      }
+    })
+    expect(lightBridgeColors).toContain('var(--ink-secondary)')
+  })
+
+  // Uploaded SVG icons may carry their own fills and strokes. Their wrapper
+  // inherits currentColor while the nested SVG receives block layout without recoloring.
+  it('keeps uploaded SVG colors intact', () => {
+    expect(
+      cssRules(sidebar.styles, '.sidebar-svg-icon').flatMap((rule) => declarations(rule, 'color')),
+    ).toEqual(['currentColor'])
+    expect(
+      cssRules(sidebar.styles, '.sidebar-svg-icon :deep(svg)').flatMap((rule) =>
+        declarations(rule, 'display'),
+      ),
+    ).toEqual(['block'])
+    const overrides: string[] = []
+    sidebar.styles.walkDecls(/^(fill|stroke)$/, (declaration) => {
+      overrides.push(declaration.value)
+    })
+    expect(overrides).toEqual([])
+  })
+})
+
+describe('AppSidebar navigation', () => {
+  // Admin personal navigation keeps the dashboard before model browsing. Its
+  // ordering is checked on rendered links after the separate administrator section.
+  it('places the personal dashboard before models for administrators', () => {
+    state.isAdmin = true
+    const paths = mountSidebar()
+      .findAll('router-link-stub')
+      .map((link) => link.attributes('to'))
+    expect(paths.indexOf('/dashboard')).toBeGreaterThanOrEqual(0)
+    expect(paths.indexOf('/models')).toBeGreaterThan(paths.indexOf('/dashboard'))
+  })
+
+  // Team visibility uses the public switch for both ordinary and administrator
+  // entries. Missing settings retain team access, while an explicit false hides it.
+  it.each([undefined, false, true])('applies team_enabled=%s to both menus', (flag) => {
+    if (flag !== undefined) state.settings.team_enabled = flag
+    state.isAdmin = true
+    const paths = mountSidebar()
+      .findAll('router-link-stub')
+      .map((link) => link.attributes('to'))
+    expect(paths.includes('/team')).toBe(flag !== false)
+    expect(paths.includes('/admin/teams')).toBe(flag !== false)
+    state.isAdmin = false
+    expect(
+      mountSidebar()
+        .findAll('router-link-stub')
+        .some((link) => link.attributes('to') === '/team'),
+    ).toBe(flag !== false)
+  })
+
+  // User and administrator personal menus share distinct icons for common routes.
+  // Enabling affiliate access makes all four entries available for rendered inspection.
+  it.each([false, true])('uses distinct personal icons for admin=%s', (isAdmin) => {
+    state.isAdmin = isAdmin
+    state.settings.affiliate_enabled = true
+    const wrapper = mountSidebar()
+    for (const [path, icon] of [
+      ['/usage-ranking', 'ranking'],
+      ['/usage', 'chart'],
+      ['/team', 'users'],
+      ['/affiliate', 'affiliate'],
+    ]) {
+      const link = wrapper
+        .findAll('router-link-stub')
+        .find((item) => item.attributes('to') === path)!
+      expect(link.get('icon-stub').attributes('name')).toBe(icon)
+    }
+  })
+
+  // Risk-control navigation follows its independent public feature flag. An
+  // administrator sees the entry exactly when that flag is explicitly enabled.
+  it.each([false, true])('gates risk control when enabled=%s', (enabled) => {
+    state.isAdmin = true
+    state.settings.risk_control_enabled = enabled
+    expect(
+      mountSidebar()
+        .findAll('router-link-stub')
+        .some((link) => link.attributes('to') === '/admin/risk-control'),
+    ).toBe(enabled)
+  })
+
+  // Before public settings finish loading, resolveFeatureEnabled applies each flag's
+  // explicit default instead of reading unloaded snapshot values.
+  it('applies fail-open and fail-close defaults while public settings are unloaded', () => {
+    state.isAdmin = true
+    state.publicSettingsLoaded = false
+    state.settings = {
+      team_enabled: false,
+      creative_enabled: false,
+      usage_ranking_enabled: false,
+      payment_enabled: true,
+      affiliate_enabled: true,
+      risk_control_enabled: true,
+    }
+    const paths = mountSidebar()
+      .findAll('router-link-stub')
+      .map((link) => link.attributes('to'))
+    expect(paths).toContain('/team')
+    expect(paths).toContain('/creative')
+    expect(paths).toContain('/usage-ranking')
+    expect(paths).not.toContain('/purchase')
+    expect(paths).not.toContain('/orders')
+    expect(paths).not.toContain('/affiliate')
+    expect(paths).not.toContain('/admin/risk-control')
+  })
+})
+
+// Different plugins declare tied priorities and both user and administrator menus.
+// The sidebar preserves audience boundaries and stable plugin identity ordering in the ordinary user section.
+it('filters and orders accepted plugin menu contributions', () => {
+  state.plugins = ['test.zeta', 'test.alpha'].map((id): PluginUI => ({
+    id,
+    version: '1.0.0',
+    name: id,
+    script: { url: '/asset', integrity: 'hash' },
+    styles: [],
+    pages: [],
+    menus: [
+      {
+        page: 'home',
+        audience: 'user',
+        route: `/ext/${id}`,
+        label: id,
+        order: 10,
+        icon_svg: '<svg onload="alert(1)"><path /></svg>',
+      },
+      {
+        page: 'admin',
+        audience: 'admin',
+        route: `/admin/ext/${id}`,
+        label: 'Admin only',
+        order: 0,
+        icon_svg: '',
+      },
+    ],
+  }))
+  const wrapper = mountSidebar()
+  const links = wrapper.findAll('[to]').map((link) => link.attributes('to'))
+  expect(links.indexOf('/ext/test.alpha')).toBeLessThan(links.indexOf('/ext/test.zeta'))
+  expect(links).not.toContain('/admin/ext/test.alpha')
+  expect(wrapper.html()).not.toContain('onload=')
+})

@@ -1,0 +1,210 @@
+package app
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/TokenFlux/TokenRouter/internal/app/lifecycle"
+	"github.com/TokenFlux/TokenRouter/internal/billing"
+	"github.com/TokenFlux/TokenRouter/internal/config"
+	"github.com/TokenFlux/TokenRouter/internal/egress"
+	"github.com/TokenFlux/TokenRouter/internal/gateway"
+	gatewayadapter "github.com/TokenFlux/TokenRouter/internal/gateway/provider"
+	"github.com/TokenFlux/TokenRouter/internal/gateway/provider/catalogue"
+	"github.com/TokenFlux/TokenRouter/internal/gateway/provider/selection"
+	"github.com/TokenFlux/TokenRouter/internal/gateway/session"
+	"github.com/TokenFlux/TokenRouter/internal/infra/telemetry/logging"
+	"github.com/TokenFlux/TokenRouter/internal/moderation"
+	"github.com/TokenFlux/TokenRouter/internal/provider"
+	"github.com/TokenFlux/TokenRouter/internal/provider/postgres"
+	provideradapter "github.com/TokenFlux/TokenRouter/internal/provider/provider"
+	"github.com/TokenFlux/TokenRouter/internal/routing"
+	"github.com/TokenFlux/TokenRouter/internal/scheduler"
+	"github.com/TokenFlux/TokenRouter/internal/settings"
+	"github.com/TokenFlux/TokenRouter/internal/upstream/antigravity"
+	"github.com/TokenFlux/TokenRouter/internal/upstream/openai"
+	"github.com/TokenFlux/TokenRouter/internal/usage"
+	usagepostgres "github.com/TokenFlux/TokenRouter/internal/usage/postgres"
+)
+
+// gateway_selection.go constructs gateway provider selection, model
+// diagnostics, and runtime policy readers.
+// Provider selection shares feedback, group policies, quota gates, containment,
+// and sticky-session statistics across execution paths. Assembly captures
+// startup scheduling options but binds dynamic readers for platform policy,
+// while diagnostic functions distinguish general, compatible, and
+// already-resolved routing models.
+
+// gatewayModelAvailability holds diagnostic readers for three gateway model-
+// resolution cases.
+type gatewayModelAvailability struct {
+	// Messages uses the general reader. Compatible resolves compatible models,
+	// while Resolved accepts the compatible routing identity; all are built from the same stores.
+	Messages   routing.ModelAvailabilityDiagnoser // general request diagnosis
+	Compatible routing.ModelAvailabilityDiagnoser // compatible request diagnosis
+	Resolved   routing.ModelAvailabilityDiagnoser // resolved routing diagnosis
+}
+
+// provideGatewayModelAvailability constructs general and compatible diagnostics
+// from persistent provider reads. Nil store leaves the provider source unset;
+// Compatible and Resolved use the same compatible reader with different model-
+// resolution entry methods.
+func provideGatewayModelAvailability(store *postgres.ProviderStore, modelConfigs *routing.PricingConfigService) *gatewayModelAvailability {
+	var source catalogue.AvailabilityProviders
+	if store != nil {
+		source = store
+	}
+	general := catalogue.NewModelAvailability(source, modelConfigs, false)
+	compatible := catalogue.NewModelAvailability(source, modelConfigs, true)
+	return &gatewayModelAvailability{
+		Messages:   routing.ModelAvailabilityDiagnoserFunc(general.DiagnoseGeneral),
+		Compatible: routing.ModelAvailabilityDiagnoserFunc(compatible.DiagnoseCompatible),
+		Resolved:   routing.ModelAvailabilityDiagnoserFunc(compatible.DiagnoseCompatibleRouting),
+	}
+}
+
+// provideGatewayRuntimeReaders binds shared dynamic readers and installs
+// platform user-agent resolvers. gatewayRuntime is required for those
+// callbacks; platform libraries read the resulting settings on demand,
+// including Codex through an independent background context.
+func provideGatewayRuntimeReaders(gatewayRuntime *gateway.RuntimeSettings, providerRuntime *provider.RuntimeSettings, attributes *routing.ModelAttributeService) *gatewayadapter.RuntimeReaders {
+	antigravity.SetUserAgentVersionResolver(gatewayRuntime.GetAntigravityUserAgentVersion)
+	openai.SetCodexCanonicalUserAgentResolver(func() string { return gatewayRuntime.GetOpenAICodexUserAgent(context.Background()) })
+	return &gatewayadapter.RuntimeReaders{Attributes: attributes, Gateway: gatewayRuntime, Provider: providerRuntime}
+}
+
+// provideModerationSettings binds gateway moderation policy to the shared
+// settings store and registers unsubscribe cleanup when manager is provided.
+func provideModerationSettings(store *settings.Store, manager *lifecycle.Manager) *moderation.RuntimeSettings {
+	rs := moderation.NewRuntimeSettings(store, settings.ErrSettingNotFound)
+	if manager != nil {
+		manager.Register(lifecycle.Hook{
+			Name:      "ModerationRuntimeSettings",
+			StopOrder: shutdownStageSettings,
+			Stop: func(context.Context) error {
+				rs.Close()
+				return nil
+			},
+		})
+	}
+	return rs
+}
+
+// provideSelectionReads groups provider, group, and snapshot reads for
+// selection.
+func provideSelectionReads(providers *executionProviderStore, groups routing.GroupRepository, snapshots selection.Snapshots) selection.Reads {
+	return selection.Reads{Providers: providers, Groups: groups, Snapshot: snapshots}
+}
+
+// provideSelectionShared binds shared selection feedback, parameters, health,
+// and group policy, wiring in-memory checkpoint persistence onto concurrency
+// without performing network I/O during dependency construction. Lifecycle
+// startup and shutdown hooks on ConcurrencyService own Redis warm restoration
+// and final checkpoint flushing.
+func provideSelectionShared(cache session.GatewayCache, concurrency *scheduler.ConcurrencyService, health *provideradapter.UpstreamHealth, modelConfigs *routing.PricingConfigService, shared *schedulerSharedState) selection.Shared {
+	if concurrency != nil && shared != nil && shared.Feedback != nil {
+		concurrency.BindFeedback(shared.Feedback)
+	}
+	return selection.Shared{
+		Cache:         cache,
+		Concurrency:   concurrency,
+		Health:        health,
+		GroupPolicies: modelConfigs,
+		Parameters:    shared.Parameters,
+		Feedback:      shared.Feedback,
+	}
+}
+
+// selectionOptions applies scheduler policies and configured binding lifetimes.
+func selectionOptions(cfg *config.Config) selection.Options {
+	options := selection.DefaultOptions()
+	if cfg == nil {
+		return options
+	}
+	options.DebugRouting = cfg.Debug.ModelRoutingLog
+	s := cfg.Scheduling
+	options.Scheduling = scheduler.FlowOptions{LoadBatchEnabled: s.LoadBatch.Enabled, PreferSoonestReset: s.PreferSoonestReset, FallbackMaxWaiting: s.AlternateProviderWait.MaxWaiting, StickySessionMaxWaiting: s.StickyProviderWait.MaxWaiting, FallbackSelectionMode: s.AlternateSelectionMode, FallbackWaitTimeout: time.Duration(s.AlternateProviderWait.TimeoutSeconds) * time.Second, StickySessionWaitTimeout: time.Duration(s.StickyProviderWait.TimeoutSeconds) * time.Second}
+	ws := cfg.Scheduling.SessionAffinity
+	if ws.TTLSeconds > 0 {
+		// Session-affinity expiry receives the configured lifetime expressed in seconds.
+		options.StickyTTL = time.Duration(ws.TTLSeconds) * time.Second
+	}
+	if ws.ResponseIDTTLSeconds > 0 {
+		// Response affinity receives the configured lifetime expressed in seconds.
+		options.ResponseTTL = time.Duration(ws.ResponseIDTTLSeconds) * time.Second
+	}
+	return options
+}
+
+// provideSelectionModelTransient constructs shared model-transient state using
+// its default capacity.
+func provideSelectionModelTransient() *provider.ModelTransientState {
+	return provider.NewModelTransientState(0)
+}
+
+// provideSelectionProxyCircuit applies positive thresholds and durations to
+// default proxy-circuit settings. Disabled is copied directly when cfg exists,
+// while nonpositive window and quarantine seconds retain the constructor
+// options' defaults.
+func provideSelectionProxyCircuit(cfg *config.Config) *egress.ProxyStreamCircuit {
+	options := egress.DefaultProxyStreamCircuitSettings()
+	if cfg != nil {
+		value := cfg.Gateway.OpenAI.ProxyStreamCircuit
+		options.Disabled = !value.Enabled
+		if value.FailureThreshold > 0 {
+			options.FailureThreshold = value.FailureThreshold
+		}
+		if value.WindowSeconds > 0 {
+			// Failure accumulation uses the configured circuit window converted from seconds.
+			options.FailureWindow = time.Duration(value.WindowSeconds) * time.Second
+		}
+		if value.TTLSeconds > 0 {
+			// Quarantine expiry uses the configured circuit lifetime converted from seconds.
+			options.QuarantineTTL = time.Duration(value.TTLSeconds) * time.Second
+		}
+	}
+	return egress.NewProxyStreamCircuit(options)
+}
+
+// provideGenericSelection binds generic selection to cost guards, RPM,
+// sessions, and free-quota gates. nativeUsage supplies statistics, gates
+// supplies the configured guard, and window prefetch is enabled only when both
+// windows and source are present.
+func provideGenericSelection(reads selection.Reads, shared selection.Shared, cfg *config.Config, windows billing.WindowCostCache, source usage.UsageLogRepository, nativeUsage *usagepostgres.Store, rpm scheduler.RPMCache, sessions scheduler.SessionLimitCache, gates *selectionFreeQuotaGates, providers *postgres.ProviderStore) *selection.Generic {
+	stats := usageWindowStats{nativeUsage}
+	guard := billing.NewWindowCostGuard(windows, stats, billing.WindowCostGuardOptions{Now: time.Now, Stats: billing.SharedWindowCostMetrics(), Log: func(format string, args ...any) { logging.LegacyPrintf("service.gateway", format, args...) }, Debug: slog.Debug})
+	var write func(context.Context, int64, string) error
+	if providers != nil {
+		write = providers.SetError
+	}
+	return selection.NewGeneric(selection.GenericDependencies{
+		Reads:                   reads,
+		Shared:                  shared,
+		Window:                  guard,
+		WindowPrefetchAvailable: windows != nil && source != nil,
+		RPM:                     rpm,
+		Sessions:                sessions,
+		FreeQuota:               gates.Generic,
+		SetProviderError:        write,
+	}, selectionOptions(cfg))
+}
+
+// provideCompatibleSelection combines generic selection and Gemini quota prechecks with shared
+// health and sticky state. state and gates provide required fields; options
+// capture startup policy while quota, response state, and runtime blocks remain
+// shared dependencies.
+func provideCompatibleSelection(generic *selection.Generic, gemini *provider.GeminiPrecheck, reads selection.Reads, shared selection.Shared, cfg *config.Config, responses *session.OpenAIWSStateStore, quota *provider.QuotaSettingsCache, blocks *provider.RuntimeBlockState, transient *provider.ModelTransientState, proxy *egress.ProxyStreamCircuit, gates *selectionFreeQuotaGates) *selection.Compatible {
+	return selection.NewCompatible(selection.CompatibleDependencies{
+		Generic: generic, GeminiQuota: gemini,
+		Reads:                reads,
+		Shared:               shared,
+		Responses:            responses,
+		QuotaSettings:        quota,
+		RuntimeBlocks:        blocks,
+		ModelTransient:       transient,
+		ProxyCircuit:         proxy,
+		FreeQuota:            gates.Compatible,
+		NewAdvancedFreeQuota: gates.Advanced,
+	}, selectionOptions(cfg))
+}

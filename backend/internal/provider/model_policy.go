@@ -1,0 +1,162 @@
+package provider
+
+import (
+	"strings"
+
+	"github.com/TokenFlux/TokenRouter/internal/routing/capability"
+	"github.com/TokenFlux/TokenRouter/internal/routing/modelmap"
+)
+
+// model_policy.go evaluates provider model admission and enumerates configured
+// request model names.
+// Provider model admission checks the mapped model against an effective scope,
+// then applies platform eligibility. Records use a nonempty explicit
+// whitelist or the global wildcard.
+//
+// Mapping precedence checks exact keys (raw, then trimmed) before terminal
+// wildcard prefixes (trimmed, then raw) via routing/modelmap, preventing an
+// untrimmed wildcard from shadowing a trimmed exact key. Whitelist comparisons
+// trim and ignore case via modelmap.MatchesFold, with Qoder route aliases
+// compared through an optional normalizer.
+// Candidate enumeration gathers finite configured names for later admission;
+// platform eligibility remains a separate check for those candidates.
+
+// ModelPlatformRules supplies optional alias normalization and platform admission
+// callbacks for checking the selected final provider model.
+type ModelPlatformRules struct {
+	// NormalizeQoder compares route aliases on Qoder records. A nil callback leaves
+	// whitelist matching to exact case-folded names and terminal wildcard prefixes.
+	NormalizeQoder func(string) string
+	// QoderCompatible checks account eligibility for Qoder records. When nil, model
+	// admission does not impose an additional account check through this rule.
+	QoderCompatible func(string) bool
+	// OpenAIOAuthServable adds account-model eligibility for OpenAI OAuth records.
+	// A nil callback leaves that check to other callers or admission layers.
+	OpenAIOAuthServable func(string) bool
+}
+
+// IsModelSupported reports whether a requested model passes provider admission
+// without a request reasoning effort. It delegates to IsModelSupportedForEffort
+// with an empty effort so ordinary admission evaluates model_mapping only.
+func (r *Record) IsModelSupported(requestedModel string, defaults ModelMappingDefaults, rules ModelPlatformRules) bool {
+	return r.IsModelSupportedForEffort(requestedModel, "", defaults, rules)
+}
+
+// IsModelSupportedForEffort reports whether a requested model and optional
+// reasoning effort pass provider admission. Nil records are rejected. Mapping
+// executes once (checking effort_model_mapping when effort is nonblank before
+// falling back to model_mapping), so an alias is tested through its final
+// target rather than its request spelling.
+//
+// Qoder account eligibility and OpenAI OAuth eligibility
+// apply to the mapped target after membership succeeds. Supplied callbacks can
+// read live record state, so callers keep configuration stable during a check.
+func (r *Record) IsModelSupportedForEffort(requestedModel, effort string, defaults ModelMappingDefaults, rules ModelPlatformRules) bool {
+	if r == nil {
+		return false
+	}
+	mapping := ResolveModelMapping(r, defaults)
+	model, _, _ := ResolveMappedModelForEffort(mapping, ResolveEffortModelMapping(r), requestedModel, effort)
+	scope := r.effectiveModelScope(mapping)
+	if !ModelInFinalWhitelist(r.Platform, model, scope, rules.NormalizeQoder) {
+		return false
+	}
+	return r.modelPlatformAllows(model, rules)
+}
+
+// modelPlatformAllows reports whether a final model passes supplied platform
+// callbacks for a nonnil record. A record with per-model protocol declarations
+// requires the model to be declared; Qoder account and OpenAI OAuth checks use
+// their supplied callbacks. Missing callbacks leave those checks to callers.
+func (r *Record) modelPlatformAllows(model string, rules ModelPlatformRules) bool {
+	if protocols := r.ModelProtocols(); protocols != nil {
+		if _, declared := protocols[model]; !declared {
+			return false
+		}
+	}
+	if r.Platform == capability.PlatformQoder && rules.QoderCompatible != nil && !rules.QoderCompatible(model) {
+		return false
+	}
+	if r.IsOpenAIOAuth() && rules.OpenAIOAuthServable != nil {
+		return rules.OpenAIOAuthServable(model)
+	}
+	return true
+}
+
+// FinalModelWhitelisted checks effective whitelist membership and Qoder account
+// eligibility for an already selected final model. Nil records are rejected and
+// model is used directly, so callers perform their intended mapping beforehand.
+//
+// Resolving the effective scope can require Antigravity defaults.
+// OpenAI OAuth servability is checked by IsModelSupported when full admission is
+// needed. This method supports platform adapters that resolve their final model
+// before checking its permitted scope.
+func (r *Record) FinalModelWhitelisted(model string, defaults ModelMappingDefaults, rules ModelPlatformRules) bool {
+	if r == nil {
+		return false
+	}
+	if r.Platform == capability.PlatformQoder && rules.QoderCompatible != nil && !rules.QoderCompatible(model) {
+		return false
+	}
+	return ModelInFinalWhitelist(r.Platform, model, r.effectiveModelScope(ResolveModelMapping(r, defaults)), rules.NormalizeQoder)
+}
+
+// effectiveModelScope returns the final-model scope for a nonnil provider record.
+// Records use a nonempty explicit whitelist; missing, empty, or wholly
+// invalid explicit lists become the global wildcard. Legacy identity mappings
+// do not restrict these records.
+func (r *Record) effectiveModelScope(mapping map[string]string) map[string]struct{} {
+	whitelist, explicit := ResolveFinalModelWhitelist(r.Platform, r.Credentials, mapping)
+	if explicit && len(whitelist) > 0 {
+		return whitelist
+	}
+	return map[string]struct{}{"*": {}}
+}
+
+// GetConfiguredRequestModels returns sorted, distinct candidate names from the
+// effective scope, mappings, and platform enumeration. Nil records return nil.
+// These candidates use whitelist membership; callers apply platform and protocol
+// eligibility before presenting a requestable catalogue. Configured spellings
+// remain untrimmed and can include an empty concrete name.
+func (r *Record) GetConfiguredRequestModels(defaults ModelMappingDefaults) []string {
+	if r == nil {
+		return nil
+	}
+	mapping := ResolveModelMapping(r, defaults)
+	effortMapping := ResolveEffortModelMapping(r)
+	scope := r.effectiveModelScope(mapping)
+	var platformModels []string
+	if defaults.Models != nil {
+		platformModels = defaults.Models(r)
+	}
+	return configuredRequestModels(mapping, effortMapping, scope, platformModels, func(model string) bool { return ModelInFinalWhitelist(r.Platform, model, scope, nil) })
+}
+
+// ModelInFinalWhitelist reports whether a final model matches a supplied scope.
+// An empty scope rejects every model. Names and patterns are trimmed and
+// compared via modelmap.MatchesFold (Unicode EqualFold for exact matches,
+// lowercased prefixes for terminal wildcards).
+//
+// Qoder can also compare the normalizer's route keys for each name and pattern.
+// A nil normalizer disables that alias comparison. These checks establish
+// membership only; callers separately evaluate site, account, and protocol
+// eligibility, and provide an effective wildcard scope when unrestricted access
+// is intended.
+func ModelInFinalWhitelist(platform, model string, whitelist map[string]struct{}, normalizeQoder func(string) string) bool {
+	if len(whitelist) == 0 {
+		return false
+	}
+	model = strings.TrimSpace(model)
+	for pattern := range whitelist {
+		pattern = strings.TrimSpace(pattern)
+		if modelmap.MatchesFold(pattern, model) {
+			return true
+		}
+		// Qoder request aliases can name the same route with different spellings.
+		// Compare normalized keys after direct matching so whitelist entries cover those aliases.
+		if platform == capability.PlatformQoder && normalizeQoder != nil && normalizeQoder(pattern) == normalizeQoder(model) {
+			return true
+		}
+	}
+	return false
+}

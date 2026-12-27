@@ -1,0 +1,2041 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * style.css defines application design tokens, base control styling, shared
+ * component classes, and runtime motion rules. Layout dimensions, overlay levels,
+ * and radius tokens connect component CSS with Tailwind utilities and imperative
+ * browser behavior. Their shared values keep offsets, sizing, and stacking
+ * consistent across page shells and floating controls.
+ *
+ * Rule order carries the cascade: base defaults precede component recipes,
+ * transition classes stay outside Tailwind layers, and utilities finish with
+ * targeted theme and surface overrides. Reduced-motion rules shorten shared
+ * transitions and stop continuous spinners. Segmented controls receive their moving-
+ * background geometry from the directive through CSS variables, while modal and
+ * collapse classes retain exiting elements for their animation lifetime.
+ */
+@layer base {
+  :root {
+    /*
+     * CSS transitions and imperative content reveals read these shared motion
+     * durations, easing curves, and displacement values from the root.
+     */
+    --motion-fast: 150ms;
+    --motion-normal: 200ms;
+    --motion-layout: 220ms;
+    --motion-exit: var(--motion-fast);
+    --motion-ease: cubic-bezier(0.2, 0, 0, 1);
+    --motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+    --motion-shift: 4px;
+    /*
+     * Header height and expanded or collapsed sidebar widths supply layout sizing
+     * and offsets; consumers reference these variables to keep their spacing
+     * synchronized.
+     */
+    --header-h: 3.5rem;
+    --sidebar-w: 14rem;
+    --sidebar-w-collapsed: 4.5rem;
+    /*
+     * Semantic radius tokens define the compact, control, surface, and dialog sizes
+     * used by Tailwind utilities and handwritten component styles.
+     */
+    --radius-compact: 6px;
+    --radius-control: 8px;
+    --radius-surface: 12px;
+    --radius-dialog: 16px;
+    /*
+     * Overlay layers share these values with Tailwind z-index utilities and
+     * constants/overlay.ts. Header and modal layers share a level and follow DOM
+     * order; nested modals and announcements rise above them. Menu overlays and
+     * notifications precede help tooltips, while teleported dropdowns sit above the
+     * driver.js tour level.
+     */
+    /* Chart tooltips clear navigation sidebars while staying below headers and dialogs. */
+    --z-chart-tooltip: 45;
+    --z-sidebar-overlay: 30;
+    --z-sidebar: 40;
+    --z-header: 50;
+    --z-modal: 50;
+    --z-modal-nested: 60;
+    --z-tooltip: 100;
+    --z-announcement: 100;
+    --z-announcement-raised: 120;
+    --z-announcement-top: 140;
+    --z-menu-overlay: 9998;
+    --z-toast: 9999;
+    --z-action-menu: 9999;
+    --z-teleport-tooltip: 9999; /* Shared toast and action-menu level */
+    --z-help-tooltip: 99999;
+    --z-tour: 100000000;
+    --z-teleport-dropdown: 100000020;
+    /*
+     * Normal and strong overlays use separate opacity tokens; html.dark increases
+     * both so panels remain distinct from the darker page beneath them.
+     */
+    --overlay-bg: rgb(0 0 0 / 0.5);
+    --overlay-bg-strong: rgb(0 0 0 / 0.7);
+    /*
+     * Floating panels use compact menu, regular menu, and content-panel height
+     * limits to constrain scrolling consistently across their corresponding
+     * components.
+     */
+    --max-h-menu-sm: 15rem;
+    --max-h-menu: 20rem;
+    --max-h-panel: 26.25rem;
+    /*
+     * Semantic surface tokens expose RGB channel triplets and opaque color values
+     * for neutral surfaces, inverse dark chrome, and selected table rows. Static
+     * inset surfaces (--surface-subtle) stay quieter than interactive hover fills
+     * (--surface-hover) so recessed containers avoid chalky contrast while pointer
+     * feedback remains distinct. Tailwind composes the RGB channels with alpha
+     * modifiers, while handwritten styles read the opaque variables directly.
+     */
+    --surface-canvas-rgb: 252 252 254;
+    --surface-base-rgb: 255 255 255;
+    --surface-subtle-rgb: 250 250 250;
+    --surface-hover-rgb: 244 244 245;
+    --surface-strong-rgb: 228 228 231;
+    /* Neutral badges and icon tiles share a softer fill in light mode.
+       Dark mode keeps the stronger fill so they stand out on dark cards. */
+    --surface-badge-rgb: var(--surface-hover-rgb);
+    --surface-inverse-rgb: 24 24 27;
+    --surface-selected-rgb: 245 251 255;
+    --surface-canvas: rgb(var(--surface-canvas-rgb));
+    --surface-base: rgb(var(--surface-base-rgb));
+    --surface-subtle: rgb(var(--surface-subtle-rgb));
+    --surface-hover: rgb(var(--surface-hover-rgb));
+    --surface-strong: rgb(var(--surface-strong-rgb));
+    --surface-badge: rgb(var(--surface-badge-rgb));
+    --surface-inverse: rgb(var(--surface-inverse-rgb));
+    --surface-selected: rgb(var(--surface-selected-rgb));
+    /* @project-doc docs/architecture/frontend_ui_conventions.md#dark_colors */
+    /* Neutral ink keeps labels and helper text distinct from blue action states. */
+    --ink-primary-rgb: 24 24 27;
+    --ink-ui-rgb: 63 63 70;
+    --ink-secondary-rgb: 91 91 100;
+    --ink-muted-rgb: 111 111 120;
+    --ink-primary: rgb(var(--ink-primary-rgb));
+    --ink-ui: rgb(var(--ink-ui-rgb));
+    --ink-secondary: rgb(var(--ink-secondary-rgb));
+    --ink-muted: rgb(var(--ink-muted-rgb));
+    /*
+     * Page shells and document scrollbar tracks share --page-bg as a stable alias
+     * for the canvas tier so existing consumers follow both themes automatically.
+     */
+    --page-bg: var(--surface-canvas);
+    /*
+     * Plugin styles share native button, card, input, body, and badge colors.
+     * Surface and text entries alias the semantic surface and ink tokens.
+     */
+    --tr-color-brand: theme('colors.primary.600');
+    --tr-color-brand-contrast: theme('colors.white');
+    /* Accent foreground follows native links and selections, independently of button fill. */
+    --tr-color-accent: theme('colors.primary.600');
+    --tr-color-surface: var(--surface-base);
+    --tr-color-surface-muted: var(--surface-subtle);
+    --tr-color-border: rgb(0 0 0 / 0.08);
+    --tr-color-text: var(--ink-primary);
+    --tr-color-text-muted: var(--ink-secondary);
+    --tr-color-success: theme('colors.emerald.700');
+    --tr-color-warning: theme('colors.amber.700');
+    --tr-color-danger: theme('colors.red.700');
+  }
+
+  html.dark {
+    --surface-canvas-rgb: 10 10 11;
+    --surface-base-rgb: 15 15 16;
+    --surface-subtle-rgb: 19 19 21;
+    --surface-hover-rgb: 23 23 26;
+    --surface-strong-rgb: 39 39 42;
+    --surface-badge-rgb: var(--surface-strong-rgb);
+    --surface-inverse-rgb: 15 15 16;
+    --surface-selected-rgb: 14 31 35;
+    --ink-primary-rgb: 250 250 250;
+    --ink-ui-rgb: 222 224 226;
+    --ink-secondary-rgb: 161 161 170;
+    --ink-muted-rgb: 139 139 148;
+    --tr-color-accent: theme('colors.primary.500');
+    --tr-color-border: theme('borderColor.dark.600');
+    --tr-color-success: theme('colors.emerald.400');
+    --tr-color-warning: theme('colors.amber.400');
+    --tr-color-danger: theme('colors.red.400');
+    --overlay-bg: rgb(0 0 0 / 0.7);
+    --overlay-bg-strong: rgb(0 0 0 / 0.85);
+  }
+
+  * {
+    @apply border-black/8 dark:border-dark-600;
+  }
+
+  /*
+   * Button text and images resist selection and dragging so repeated control clicks
+   * do not select labels; ordinary document text remains selectable.
+   */
+  button,
+  [role='button'] {
+    @apply select-none;
+  }
+
+  button img,
+  [role='button'] img {
+    -webkit-user-drag: none;
+  }
+
+  /*
+   * Radio and range controls retain browser rendering while using the shared primary
+   * color for their selected or active portions.
+   */
+  input[type='radio'],
+  input[type='range'] {
+    accent-color: theme('colors.primary.600');
+  }
+
+  /*
+   * Native checkbox inputs retain their checked and indeterminate states while these
+   * rules provide the shared marks and transitions for both states. The .check-mark
+   * span reuses the same box and mark when a whole row acts as the control, such as
+   * filter options, and data-checked='true' selects its checked appearance.
+   */
+  :where(input[type='checkbox'], .check-mark) {
+    --checkbox-fill: theme('colors.primary.700');
+    appearance: none;
+    display: inline-grid;
+    place-items: center;
+    width: 1rem;
+    height: 1rem;
+    padding: 0;
+    flex-shrink: 0;
+    vertical-align: middle;
+    border: 1px solid theme('colors.gray.300');
+    border-radius: var(--radius-compact);
+    background-color: var(--surface-base);
+    transition:
+      background-color var(--motion-fast) var(--motion-ease),
+      border-color var(--motion-fast) var(--motion-ease);
+  }
+
+  input[type='checkbox']::before,
+  .check-mark::before {
+    content: '';
+    width: 100%;
+    height: 100%;
+    background-color: white; /* check-ui-allow: masked white checkmark glyph inside primary fill */
+    /*
+     * The checkbox mark uses the shared check path and a 1.75 stroke so its shape
+     * matches the application icon system.
+     */
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 12 9 17L20 6' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+      center / contain no-repeat;
+    opacity: 0;
+    transform: scale(0.65);
+    transition:
+      opacity var(--motion-fast) var(--motion-ease),
+      transform var(--motion-fast) var(--motion-ease);
+  }
+
+  input[type='checkbox']:checked,
+  input[type='checkbox']:indeterminate,
+  .check-mark[data-checked='true'] {
+    border-color: var(--checkbox-fill);
+    background-color: var(--checkbox-fill);
+  }
+
+  input[type='checkbox']:checked::before,
+  input[type='checkbox']:indeterminate::before,
+  .check-mark[data-checked='true']::before {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  input[type='checkbox']:indeterminate::before {
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M5 12h14' stroke='black' stroke-width='1.75' stroke-linecap='round'/%3E%3C/svg%3E");
+  }
+
+  input[type='checkbox']:focus-visible {
+    outline: 2px solid var(--checkbox-fill);
+    outline-offset: 2px;
+  }
+
+  input[type='checkbox']:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  html.dark input[type='checkbox'],
+  html.dark .check-mark {
+    --checkbox-fill: theme('colors.primary.600');
+    border-color: theme('borderColor.dark.500');
+  }
+
+  html.dark input[type='checkbox']:checked,
+  html.dark input[type='checkbox']:indeterminate,
+  html.dark .check-mark[data-checked='true'] {
+    border-color: var(--checkbox-fill);
+    background-color: var(--checkbox-fill);
+  }
+
+  /*
+   * Forced-color mode delegates checkbox painting to the browser so system colors
+   * can distinguish checked and indeterminate states when custom masks are
+   * unsuitable.
+   */
+  @media (forced-colors: active) {
+    input[type='checkbox'] {
+      appearance: auto;
+    }
+
+    input[type='checkbox']::before {
+      display: none;
+    }
+
+    /*
+     * The decorative mark has no native rendering to fall back on, so it paints
+     * itself with system colors that keep the checked state visible.
+     */
+    .check-mark {
+      forced-color-adjust: none;
+      border-color: CanvasText;
+      background-color: Canvas;
+    }
+
+    .check-mark[data-checked='true'] {
+      border-color: Highlight;
+      background-color: Highlight;
+    }
+
+    .check-mark::before {
+      background-color: HighlightText;
+    }
+  }
+
+  html {
+    @apply scroll-smooth font-sans antialiased;
+    width: 100%;
+    min-width: 0;
+    color-scheme: light;
+    scrollbar-color: rgba(18, 167, 232, 0.26) transparent;
+    scrollbar-width: thin;
+    background: var(--page-bg);
+  }
+
+  html.dark {
+    color-scheme: dark;
+    scrollbar-color: rgba(161, 161, 170, 0.45) var(--page-bg);
+  }
+
+  body {
+    @apply text-gray-900 dark:text-dark-100;
+    @apply min-h-screen;
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+    overflow-x: hidden;
+    background: var(--page-bg);
+  }
+
+  /*
+   * The application root follows the containing viewport width while permitting
+   * shrinking, keeping page content within the document width during viewport
+   * changes.
+   */
+  #app {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .dark body {
+    scrollbar-color: rgba(161, 161, 170, 0.45) var(--page-bg);
+  }
+
+  /*
+   * Disable transitions throughout theme switching so backgrounds, cards, text, and
+   * pseudo-elements update together when the theme class changes.
+   */
+  html.theme-switching,
+  html.theme-switching *,
+  html.theme-switching *::before,
+  html.theme-switching *::after {
+    transition: none !important;
+  }
+
+  /*
+   * Firefox uses standard scrollbar colors below; WebKit scrollbar selectors later
+   * provide equivalent hover and focus visibility for Chromium-based browsers.
+   */
+  @supports (-moz-appearance: none) {
+    :where(
+      .overflow-y-auto,
+      .overflow-x-auto,
+      .table-wrapper,
+      .table-container,
+      .modal-body,
+      .dialog-body,
+      .sidebar-nav,
+      .code-block
+    ) {
+      scrollbar-width: thin;
+      scrollbar-color: transparent transparent;
+    }
+
+    :where(
+      .overflow-y-auto,
+      .overflow-x-auto,
+      .table-wrapper,
+      .table-container,
+      .modal-body,
+      .dialog-body,
+      .sidebar-nav,
+      .code-block
+    ):hover,
+    :where(
+      .overflow-y-auto,
+      .overflow-x-auto,
+      .table-wrapper,
+      .table-container,
+      .modal-body,
+      .dialog-body,
+      .sidebar-nav,
+      .code-block
+    ):focus-within {
+      scrollbar-color: rgba(0, 210, 255, 0.35) transparent;
+    }
+
+    .dark
+      :where(
+        .overflow-y-auto,
+        .overflow-x-auto,
+        .table-wrapper,
+        .table-container,
+        .modal-body,
+        .dialog-body,
+        .sidebar-nav,
+        .code-block
+      ):hover,
+    .dark
+      :where(
+        .overflow-y-auto,
+        .overflow-x-auto,
+        .table-wrapper,
+        .table-container,
+        .modal-body,
+        .dialog-body,
+        .sidebar-nav,
+        .code-block
+      ):focus-within {
+      scrollbar-color: rgba(161, 161, 170, 0.35) transparent;
+    }
+  }
+
+  html::-webkit-scrollbar,
+  body::-webkit-scrollbar {
+    @apply h-2.5 w-2.5;
+  }
+
+  html::-webkit-scrollbar-track,
+  body::-webkit-scrollbar-track {
+    @apply bg-transparent;
+  }
+
+  html.dark::-webkit-scrollbar-track,
+  html.dark body::-webkit-scrollbar-track {
+    background-color: var(--page-bg);
+  }
+
+  html::-webkit-scrollbar-thumb,
+  body::-webkit-scrollbar-thumb {
+    @apply rounded-full;
+    background-color: rgba(18, 167, 232, 0.26);
+    background-clip: padding-box;
+    border: 3px solid transparent;
+    transition: background-color var(--motion-normal) ease;
+  }
+
+  html.dark::-webkit-scrollbar-thumb,
+  html.dark body::-webkit-scrollbar-thumb {
+    background-color: rgba(161, 161, 170, 0.45);
+  }
+
+  html::-webkit-scrollbar-thumb:hover,
+  body::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(18, 167, 232, 0.46);
+  }
+
+  html.dark::-webkit-scrollbar-thumb:hover,
+  html.dark body::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(161, 161, 170, 0.65);
+  }
+
+  :where(
+    .overflow-y-auto,
+    .overflow-x-auto,
+    .table-wrapper,
+    .table-container,
+    .modal-body,
+    .dialog-body,
+    .sidebar-nav,
+    .code-block
+  )::-webkit-scrollbar {
+    @apply h-2 w-2;
+  }
+
+  :where(
+    .overflow-y-auto,
+    .overflow-x-auto,
+    .table-wrapper,
+    .table-container,
+    .modal-body,
+    .dialog-body,
+    .sidebar-nav,
+    .code-block
+  )::-webkit-scrollbar-track {
+    @apply bg-transparent;
+  }
+
+  :where(
+    .overflow-y-auto,
+    .overflow-x-auto,
+    .table-wrapper,
+    .table-container,
+    .modal-body,
+    .dialog-body,
+    .sidebar-nav,
+    .code-block
+  )::-webkit-scrollbar-thumb {
+    @apply rounded-full bg-transparent;
+    transition: background-color var(--motion-normal) ease;
+  }
+
+  :where(
+      .overflow-y-auto,
+      .overflow-x-auto,
+      .table-wrapper,
+      .table-container,
+      .modal-body,
+      .dialog-body,
+      .sidebar-nav,
+      .code-block
+    ):hover::-webkit-scrollbar-thumb,
+  :where(
+      .overflow-y-auto,
+      .overflow-x-auto,
+      .table-wrapper,
+      .table-container,
+      .modal-body,
+      .dialog-body,
+      .sidebar-nav,
+      .code-block
+    ):focus-within::-webkit-scrollbar-thumb {
+    background-color: rgba(0, 210, 255, 0.32);
+  }
+
+  .dark
+    :where(
+      .overflow-y-auto,
+      .overflow-x-auto,
+      .table-wrapper,
+      .table-container,
+      .modal-body,
+      .dialog-body,
+      .sidebar-nav,
+      .code-block
+    ):hover::-webkit-scrollbar-thumb,
+  .dark
+    :where(
+      .overflow-y-auto,
+      .overflow-x-auto,
+      .table-wrapper,
+      .table-container,
+      .modal-body,
+      .dialog-body,
+      .sidebar-nav,
+      .code-block
+    ):focus-within::-webkit-scrollbar-thumb {
+    background-color: rgba(161, 161, 170, 0.3);
+  }
+
+  :where(
+      .overflow-y-auto,
+      .overflow-x-auto,
+      .table-wrapper,
+      .table-container,
+      .modal-body,
+      .dialog-body,
+      .sidebar-nav,
+      .code-block
+    )::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(0, 210, 255, 0.48);
+  }
+
+  .dark
+    :where(
+      .overflow-y-auto,
+      .overflow-x-auto,
+      .table-wrapper,
+      .table-container,
+      .modal-body,
+      .dialog-body,
+      .sidebar-nav,
+      .code-block
+    )::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(161, 161, 170, 0.5);
+  }
+
+  /*
+   * Selected text uses a translucent primary background with theme-specific
+   * foreground colors.
+   */
+  ::selection {
+    @apply bg-primary-500/20 text-primary-900 dark:bg-primary-500/30 dark:text-white;
+  }
+}
+
+@layer components {
+  /*
+   * Text links share the same affordance in templates and rendered documents.
+   * A faint underline stays discoverable at rest and strengthens to the active
+   * brand color when the link or its enclosing linked card receives hover or
+   * keyboard focus.
+   */
+  .text-link,
+  :where(.text-link-content) a[href] {
+    @apply text-black underline decoration-black/20 underline-offset-2 transition-[color,text-decoration-color] duration-fast dark:text-white dark:decoration-white/25;
+  }
+
+  /*
+   * Dark decoration-current repeats on the activated rule so :where(.text-link-area)
+   * matches .dark .text-link specificity and overrides the faint resting underline.
+   */
+  .text-link:is(:hover, :focus-visible),
+  :where(.text-link-content) a[href]:is(:hover, :focus-visible),
+  :where(.text-link-area:is(:hover, :focus-visible, :focus-within)) .text-link {
+    @apply text-primary-600 decoration-current dark:text-primary-500 dark:decoration-current;
+  }
+
+  /*
+   * Buttons share geometry, focus indication, and disabled behavior before their
+   * semantic color variants are applied.
+   */
+  .btn {
+    @apply inline-flex select-none items-center justify-center gap-2;
+    @apply rounded-control px-4 py-1.5 text-sm font-medium;
+    /*
+     * Buttons and input controls share a thirty-six-pixel minimum height so mixed
+     * controls align within page toolbars.
+     */
+    @apply min-h-9;
+    @apply shadow-none;
+    @apply transition-colors duration-fast ease-standard;
+    /*
+     * Pointer clicks draw no focus ring, and buttons do not scale while pressed;
+     * pointer feedback comes from each variant's hover fill. Keyboard focus
+     * draws a solid outline that follows the corner radius, appears without a
+     * transition, and remains visible in forced-color modes that drop box shadows.
+     */
+    @apply outline-none;
+    @apply focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2;
+    @apply focus-visible:outline-primary-600 dark:focus-visible:outline-primary-500;
+    @apply disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-primary {
+    /* Primary actions use a solid background and a darker hover fill. */
+    @apply bg-primary-600;
+    @apply text-white shadow-none;
+    @apply hover:bg-primary-700 hover:shadow-none;
+  }
+
+  /*
+   * Standalone controls use control-surface when they own their dimensions
+   * and foreground. The translucent border picks up the fill beneath it,
+   * so changing only the fill on hover preserves the contrast at the edge.
+   */
+  .btn-secondary,
+  .control-surface {
+    @apply border-black/8 bg-surface dark:border-dark-600;
+    @apply transition-colors duration-fast;
+  }
+
+  .btn-secondary {
+    @apply border text-ink-ui shadow-none;
+  }
+
+  /*
+   * Open triggers retain their hover fill. Editable fields instead return
+   * to their resting appearance as soon as the caret enters the field.
+   */
+  :is(.btn-secondary, .control-surface, .input-trigger):is(:hover, [aria-expanded='true']):not(
+      :disabled,
+      [aria-disabled='true'],
+      [aria-selected='true']
+    ),
+  .input:read-write:hover:not(:focus),
+  .input-frame:hover:not(:disabled, [readonly], :focus-within) {
+    @apply bg-surface-hover;
+  }
+
+  .btn-ghost {
+    @apply bg-transparent text-ink-ui;
+    @apply hover:bg-surface-hover disabled:hover:bg-transparent;
+  }
+
+  .btn-danger {
+    @apply bg-red-600;
+    @apply text-white shadow-none;
+    @apply hover:bg-red-700 hover:shadow-none;
+  }
+
+  .btn-success {
+    @apply bg-emerald-600;
+    @apply text-white shadow-none;
+    @apply hover:bg-emerald-700 hover:shadow-none;
+  }
+
+  .btn-warning {
+    @apply bg-amber-500;
+    @apply text-white shadow-none;
+    @apply hover:bg-amber-600 hover:shadow-none;
+  }
+
+  .btn-stripe {
+    @apply bg-[#635bff] text-white shadow-none;
+    @apply hover:bg-[#5851ea] hover:shadow-none;
+    @apply dark:bg-[#7a73ff];
+    @apply dark:hover:bg-[#635bff];
+  }
+
+  .btn-airwallex {
+    @apply bg-[#14171A] text-white shadow-none;
+    @apply hover:bg-[#20252a] hover:shadow-none;
+    @apply dark:bg-[#7AF0C4] dark:text-gray-950;
+    @apply dark:hover:bg-[#62d9ad];
+  }
+
+  .btn-alipay {
+    @apply bg-[#00AEEF] text-white shadow-none;
+    @apply hover:bg-[#009dd6] hover:shadow-none;
+    @apply active:bg-[#008cbe];
+  }
+
+  .btn-wxpay {
+    @apply bg-[#2BB741] text-white shadow-none;
+    @apply hover:bg-[#24a038] hover:shadow-none;
+    @apply active:bg-[#1d8a2f];
+  }
+
+  .btn-sm {
+    @apply rounded-control px-3 py-1.5 text-xs;
+    @apply min-h-0;
+  }
+
+  /*
+   * Explicit h-8 and h-10 classes release the default minimum height for sized form
+   * controls; h-9 already matches the shared baseline.
+   */
+  .btn.h-8,
+  .btn.h-10,
+  .input.h-8,
+  .input.h-10 {
+    @apply min-h-0;
+  }
+
+  .btn-md {
+    @apply rounded-control px-4 py-2 text-sm;
+  }
+
+  .btn-lg {
+    @apply rounded-control px-6 py-3 text-base;
+  }
+
+  .btn-icon {
+    @apply inline-flex h-9 w-9 items-center justify-center rounded-control p-0;
+  }
+
+  /* Circular filter triggers stand apart from adjacent square toolbar actions. */
+  .btn-filter {
+    @apply size-9 rounded-full p-0;
+  }
+
+  /*
+   * Icon buttons use thirty-six-pixel regular and thirty-two-pixel compact sizes,
+   * allowing toolbars and dense controls to select the corresponding shared
+   * geometry.
+   */
+  .btn-icon-sm {
+    @apply inline-flex h-8 w-8 items-center justify-center rounded-control p-0;
+  }
+
+  /*
+   * Compact fields and composite editors use input-frame to share the input
+   * border and timing while keeping their own dimensions, padding and fill.
+   */
+  .input,
+  .input-frame {
+    @apply border border-black/8 dark:border-dark-600;
+    @apply transition duration-fast;
+  }
+
+  .input {
+    @apply w-full rounded-control px-4 py-1.5 text-sm;
+    /*
+     * Single-line inputs share the button minimum height while textarea row sizing
+     * can still expand the control vertically.
+     */
+    @apply min-h-9;
+    @apply bg-surface;
+    @apply text-ink;
+    @apply placeholder:text-ink-muted;
+    @apply outline-none;
+    @apply disabled:cursor-not-allowed disabled:bg-surface-subtle disabled:opacity-60;
+  }
+
+  /* Validation colors are independent of pointer and keyboard focus. */
+  .input-error {
+    @apply border-red-500 dark:border-red-500;
+  }
+
+  .input-label {
+    @apply mb-1.5 block text-sm font-medium text-ink-ui;
+  }
+
+  .input-hint {
+    @apply mt-1 text-xs text-ink-secondary;
+  }
+
+  .input-error-text {
+    @apply mt-1 text-xs text-red-500;
+  }
+
+  /*
+   * Select and date triggers combine input with input-trigger for dimensions and
+   * borders. Their content uses a flexible value region to separate leading content
+   * from trailing controls. Keyboard focus adds the same solid outline as buttons;
+   * aria-expanded keeps the open state visible without relying on pointer hover.
+   */
+  .input-trigger {
+    @apply flex items-center gap-2;
+    @apply cursor-pointer;
+    @apply focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2;
+    @apply focus-visible:outline-primary-600 dark:focus-visible:outline-primary-500;
+  }
+
+  /*
+   * Input icon position and text padding share inset and slot variables, with
+   * padding equal to their sum. Left and right parameters remain independent; icons
+   * or their wrappers can occupy the corresponding positions. The default matches
+   * search fields, while input-icon-lg supplies authentication form spacing.
+   */
+  .input-icon-wrap {
+    @apply relative;
+  }
+
+  .input-icon {
+    @apply pointer-events-none absolute left-0 top-1/2 -translate-y-1/2;
+    margin-left: var(--input-icon-inset, 0.75rem);
+  }
+
+  /*
+   * Right-side icons use independent spacing; interactive clear and visibility
+   * controls add input-icon-action when pointer handling needs to override an
+   * inherited disabled state.
+   */
+  .input-icon-right {
+    @apply absolute right-0 top-1/2 -translate-y-1/2;
+    left: auto;
+    margin-left: 0;
+    margin-right: var(--input-icon-inset-r, 0.75rem);
+  }
+
+  .input-icon-action {
+    @apply pointer-events-auto;
+  }
+
+  .input-has-icon {
+    padding-left: calc(var(--input-icon-inset, 0.75rem) + var(--input-icon-slot, 1.75rem));
+  }
+
+  .input-has-icon-right {
+    padding-right: calc(var(--input-icon-inset-r, 0.75rem) + var(--input-icon-slot-r, 1.75rem));
+  }
+
+  /*
+   * Large form fields use matching icon insets on both sides. Input.vue can override
+   * the right-side variables when its action area needs more width.
+   */
+  .input-icon-lg {
+    --input-icon-inset: 0.875rem;
+    --input-icon-inset-r: 0.875rem;
+    --input-icon-slot: 1.875rem;
+    --input-icon-slot-r: 1.875rem;
+  }
+
+  /*
+   * Character prefixes use a narrower slot, reducing left text padding while keeping
+   * the default icon inset for currency symbols.
+   */
+  .input-icon-text {
+    --input-icon-slot: 1.25rem;
+  }
+
+  /* Hide number input spinner buttons for cleaner UI */
+  input[type='number']::-webkit-inner-spin-button,
+  input[type='number']::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type='number'] {
+    -moz-appearance: textfield;
+  }
+
+  /* Glass surfaces share translucent primary surface fills and backdrop blur. */
+  .glass {
+    @apply bg-surface/80 backdrop-blur-xl dark:bg-surface/90;
+  }
+
+  .glass-card {
+    @apply bg-surface/75 dark:bg-surface;
+    @apply backdrop-blur-xl;
+    @apply rounded-surface;
+    @apply border border-black/8 dark:border-dark-600;
+    @apply shadow-none;
+    @apply transition duration-layout;
+  }
+
+  /*
+   * Card surfaces supply the shared radius, border, background, and transition used
+   * by page content containers.
+   */
+  .card {
+    @apply bg-surface;
+    @apply rounded-surface;
+    @apply border border-black/8 dark:border-dark-600;
+    @apply shadow-none;
+    @apply transition duration-layout;
+  }
+
+  .card-hover {
+    @apply hover:bg-surface-hover;
+  }
+
+  /* @project-doc docs/architecture/frontend_ui_conventions.md#choice_selection */
+  .choice-chip {
+    @apply border border-black/8 bg-surface text-gray-600 transition-colors duration-fast;
+    @apply dark:border-dark-600 dark:text-dark-300;
+  }
+
+  /* Keep hover less specific than selection, including on checked labels. */
+  .choice-chip:where(:hover:not(:disabled, [aria-disabled='true'])) {
+    @apply bg-surface-hover text-ink dark:text-dark-100;
+  }
+
+  /* The attribute tooltip uses an inverse surface even in light mode. */
+  .tooltip-panel .choice-chip[aria-pressed='false'] {
+    @apply border-transparent text-white dark:text-dark-100;
+  }
+
+  /* Both calendars share the same shortcuts and day buttons. */
+  .date-picker-preset,
+  .date-picker-day,
+  .date-time-picker-option {
+    @apply flex items-center rounded-control text-sm text-gray-700 transition-colors duration-fast dark:text-gray-300;
+  }
+
+  .date-picker-preset {
+    @apply justify-between gap-2 px-2.5 py-1.5 text-left aria-pressed:font-medium;
+    @apply max-sm:border max-sm:border-black/8 max-sm:dark:border-dark-600;
+  }
+
+  .date-picker-day {
+    @apply relative h-9 w-9 justify-center tabular-nums aria-pressed:font-semibold;
+    @apply disabled:cursor-not-allowed disabled:text-gray-300 dark:disabled:text-dark-600;
+  }
+
+  .date-time-picker-option {
+    @apply h-8 shrink-0 justify-center tabular-nums aria-selected:font-semibold;
+  }
+
+  .date-picker-preset:where(:hover),
+  .date-picker-day:where(:hover:enabled),
+  .date-time-picker-option:where(:hover) {
+    @apply bg-surface-hover;
+  }
+
+  .date-picker-day-today::after {
+    content: '';
+    @apply absolute bottom-1 left-1/2 h-1 w-1 -translate-x-1/2 rounded-full bg-ink-secondary;
+  }
+
+  .date-picker-day-today[aria-pressed='true']::after {
+    @apply bg-current;
+  }
+
+  .choice-chip[aria-pressed='true'],
+  .choice-chip[aria-selected='true'],
+  .choice-chip:has(> input:checked),
+  .date-picker-preset[aria-pressed='true'],
+  .pagination-page-button[aria-current='page'] {
+    /* Calendar shortcuts only have a border width when they wrap into chips. */
+    @apply border-primary-200 dark:border-primary-500/20;
+  }
+
+  .choice-chip[aria-pressed='true'],
+  .choice-chip[aria-selected='true'],
+  .choice-chip:has(> input:checked),
+  .date-picker-preset[aria-pressed='true'],
+  .date-picker-day[aria-pressed='true'],
+  .date-time-picker-option[aria-selected='true'],
+  .pagination-page-button[aria-current='page'] {
+    @apply bg-primary-100 text-primary-700 dark:bg-primary-500/8 dark:text-primary-500;
+  }
+
+  /* A 12px check and one 4px gap take the same space as two 4px
+     spacers and their gaps. Center unchecked content without reflow. */
+  .choice-chip:has(> .choice-check) {
+    @apply gap-1;
+  }
+
+  .choice-chip[aria-pressed='false'] > .choice-check {
+    @apply hidden;
+  }
+
+  .choice-chip[aria-pressed='false']:has(> .choice-check)::before,
+  .choice-chip[aria-pressed='false']:has(> .choice-check)::after {
+    content: '';
+    @apply w-1 shrink-0;
+  }
+
+  /* Calendar presets keep the check in its own trailing column. */
+  .date-picker-preset[aria-pressed='false'] > .choice-check {
+    @apply invisible;
+  }
+
+  /* Cards keep their own surface, data and icon colors. */
+  .choice-card-selected {
+    @apply border-primary-600 dark:border-primary-500;
+  }
+
+  .choice-sparkline {
+    @apply text-gray-400 transition-colors duration-fast dark:text-dark-500;
+  }
+
+  .choice-card-selected .choice-sparkline {
+    @apply text-primary-600 dark:text-primary-500;
+  }
+
+  .choice-indicator {
+    @apply border-gray-300 text-transparent dark:border-dark-500;
+  }
+
+  .choice-card-selected .choice-indicator {
+    @apply border-primary-700 bg-primary-700 text-white dark:border-primary-600 dark:bg-primary-600;
+  }
+
+  .card-glass {
+    @apply bg-surface/75 dark:bg-surface;
+    @apply backdrop-blur-xl;
+    @apply border border-black/8 dark:border-dark-600;
+    @apply shadow-none;
+  }
+
+  /*
+   * Card headers sit above an inset content divider that stops at the card's 24px
+   * horizontal inset instead of running edge to edge. Callers with tighter card
+   * padding override mx-* and py-* with utilities.
+   */
+  .card-header {
+    @apply mx-6 border-b border-black/6 py-6 dark:border-dark-700;
+  }
+
+  /*
+   * Scrolling panels outside BaseDialog reuse its edge dividers: the header or footer
+   * keeps a transparent border at rest, and binding data-clipped from useScrollEdges
+   * reveals it while the adjacent scroll region hides content beyond that edge.
+   */
+  .scroll-divider-b,
+  .scroll-divider-t {
+    transition: border-color var(--motion-fast) var(--motion-ease);
+  }
+
+  .scroll-divider-b {
+    @apply border-b border-transparent;
+  }
+
+  .scroll-divider-t {
+    @apply border-t border-transparent;
+  }
+
+  .scroll-divider-b[data-clipped],
+  .scroll-divider-t[data-clipped] {
+    @apply border-black/6 dark:border-dark-700;
+  }
+
+  /*
+   * Statistic cards combine compact content spacing with optional semantic icons and
+   * trends.
+   */
+  /*
+   * Statistic cards use the same four-unit padding as dashboard grid cards;
+   * standalone card content can choose the larger six-unit spacing.
+   */
+  .stat-card {
+    @apply card p-4;
+    @apply flex items-start gap-4;
+  }
+
+  .stat-icon {
+    @apply h-12 w-12 rounded-control;
+    @apply flex items-center justify-center;
+    @apply text-xl;
+  }
+
+  .stat-icon-primary {
+    @apply bg-primary-100 text-primary-600 dark:bg-primary-500/20 dark:text-primary-100;
+  }
+
+  .stat-icon-success {
+    @apply bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400;
+  }
+
+  .stat-icon-warning {
+    @apply bg-amber-100 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400;
+  }
+
+  .stat-icon-danger {
+    @apply bg-red-100 text-red-600 dark:bg-red-900/30 dark:text-red-400;
+  }
+
+  .stat-value {
+    @apply text-2xl font-bold text-ink truncate;
+  }
+
+  .stat-label {
+    @apply text-sm text-ink-secondary;
+  }
+
+  .stat-trend {
+    @apply mt-1 flex items-center gap-1 text-xs font-medium;
+  }
+
+  .stat-trend-up {
+    @apply text-emerald-600 dark:text-emerald-400;
+  }
+
+  .stat-trend-down {
+    @apply text-red-600 dark:text-red-400;
+  }
+
+  /* Table classes provide common cell density, borders, and row hover feedback. */
+  .table-container {
+    @apply overflow-x-auto rounded-surface border border-black/8 dark:border-dark-600;
+  }
+
+  .table {
+    @apply w-full text-sm;
+  }
+
+  .table th {
+    /*
+     * Headers share DataTable density, primary surface fill, and separator border
+     * tone so table headers and data rows stay on one surface tier.
+     */
+    @apply px-4 py-2 text-left text-xs font-medium tracking-wider;
+    @apply text-ink-secondary;
+    @apply bg-surface;
+    @apply border-b border-black/6 dark:border-dark-700;
+  }
+
+  .table td {
+    @apply px-4 py-3;
+    @apply text-ink;
+    @apply border-b border-black/6 dark:border-dark-700;
+  }
+
+  .table tr:last-child td {
+    @apply border-b-0;
+  }
+
+  .table tbody tr {
+    @apply transition-colors duration-fast;
+    @apply hover:bg-surface-hover;
+  }
+
+  /* Badges use shared pill geometry with semantic color variants. */
+  .badge {
+    @apply inline-flex items-center gap-1;
+    @apply rounded-full px-2.5 py-0.5 text-xs font-medium;
+  }
+
+  .badge-primary {
+    @apply bg-primary-100 text-primary-700 dark:bg-primary-500/20 dark:text-primary-200;
+  }
+
+  .badge-success {
+    @apply bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400;
+  }
+
+  .badge-warning {
+    @apply bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400;
+  }
+
+  .badge-danger {
+    @apply bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400;
+  }
+
+  .badge-gray {
+    @apply bg-surface-badge text-gray-700 dark:text-dark-200;
+  }
+
+  .badge-purple {
+    @apply bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400;
+  }
+
+  /* Group names and composite mappings share a 24px single-line height. */
+  .group-tag {
+    @apply inline-flex items-center rounded-compact py-0.5 text-xs leading-5;
+  }
+
+  /* Leave room for the tag within the standard 36px trigger. */
+  .input-trigger:has(.group-tag) {
+    @apply py-1;
+  }
+
+  /* Dropdown surfaces provide a shared floating menu appearance. */
+  /*
+   * Dropdown callers supply stacking, offsets, and motion for their placement while
+   * the shared class provides the rounded-control panel and 6px inset padding so
+   * rounded-compact menu items align cleanly beneath 8px control triggers.
+   */
+  .dropdown {
+    @apply absolute;
+    @apply bg-surface;
+    @apply rounded-control;
+    @apply border border-black/8 dark:border-dark-600;
+    @apply shadow-lg;
+    @apply p-1.5;
+  }
+
+  /* Tooltip surfaces and carets share theme-aware fills. */
+  /*
+   * Tooltips use the inverse dark surface in both themes with a visible outline;
+   * callers supply positioning, dimensions, padding, and any additional shadow.
+   */
+  .tooltip-panel {
+    @apply bg-surface-inverse text-white ring-1 ring-white/10;
+    @apply dark:text-dark-100 dark:ring-dark-600;
+  }
+
+  /*
+   * The caret is a rotated square sharing the panel fill. Callers position it
+   * halfway across the panel edge and select its two exposed borders.
+   */
+  .tooltip-caret {
+    @apply absolute h-2 w-2 rotate-45 border-transparent bg-surface-inverse;
+    @apply dark:border-dark-600;
+  }
+
+  /*
+   * Regular and compact menu items share concentric rounded-compact inset geometry,
+   * neutral ink, and hover fill. Override button centering so a trailing checkmark
+   * can resize the label without moving its leading edge.
+   */
+  .dropdown-item,
+  .dropdown-item-sm {
+    @apply flex w-full items-center gap-2 rounded-compact px-2.5 text-left text-sm;
+    @apply text-ink-ui;
+    @apply hover:bg-surface-hover;
+    @apply cursor-pointer transition-colors;
+  }
+
+  .dropdown-item {
+    @apply py-2;
+  }
+
+  .dropdown-item-sm {
+    @apply py-1.5;
+  }
+
+  /*
+   * Key caps show keyboard shortcuts in compact monospace text with a faint border.
+   * The global search trigger and palette use them for their shortcut hints.
+   */
+  .kbd {
+    @apply inline-flex shrink-0 items-center rounded-compact border px-1.5 font-mono text-xs leading-5;
+    @apply border-black/8 bg-surface text-ink-muted;
+    @apply dark:border-dark-600;
+  }
+
+  /*
+   * AppHeader icon actions, such as the guest theme toggle, share this icon-button
+   * size and interaction styling so the utility group stays aligned.
+   */
+  .header-status-icon-button {
+    @apply flex h-9 w-9 items-center justify-center rounded-control text-ink-ui transition-colors hover:bg-surface-hover dark:hover:text-white;
+  }
+
+  /*
+   * Header navigation entries show text labels from md upward and collapse to the
+   * 36px icon-button square below md, so callers swap label and icon with md
+   * utilities. At rest they use the medium weight and semantic ink-ui color of the
+   * account menu items, matching the header icon buttons and balance color. They
+   * switch to the brand color while hovered, keyboard focused, or holding an open
+   * dropdown. No background is painted in any state.
+   */
+  .header-nav-link {
+    @apply flex h-9 w-9 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-control text-sm font-medium transition-colors duration-fast;
+    @apply text-ink-ui;
+    @apply md:w-auto md:px-3;
+    @apply disabled:cursor-not-allowed disabled:opacity-60;
+  }
+
+  .header-nav-link:is(:hover, :focus-visible, [aria-expanded='true']) {
+    @apply text-primary-600 dark:text-primary-500;
+  }
+
+  /*
+   * Multi-section inset menus combine dropdown with p-0 and menu-section groups.
+   * Section padding keeps rounded-compact item hover fills inset inside the
+   * rounded-control panel, while adjacent groups receive separators.
+   */
+  .menu-section {
+    @apply p-1.5;
+  }
+
+  .menu-section + .menu-section {
+    @apply border-t border-black/6 dark:border-dark-700;
+  }
+
+  .menu-heading {
+    @apply px-2.5 pb-1 pt-1.5 text-xs font-medium text-ink-muted;
+  }
+
+  /*
+   * Navigation menu items share neutral hover surfaces and brand hover text with
+   * sidebar links so their labels and inherited icons respond together.
+   */
+  .menu-item {
+    @apply flex w-full items-center gap-3 rounded-compact px-2.5 py-2 text-left text-sm font-medium;
+    @apply text-ink-ui;
+    @apply transition duration-fast;
+    @apply hover:bg-surface-hover;
+    @apply hover:text-primary-700 dark:hover:text-primary-500;
+  }
+
+  .menu-item-danger {
+    @apply text-red-600 hover:bg-red-50 hover:text-red-700 dark:text-red-400 dark:hover:bg-red-500/10 dark:hover:text-red-300;
+  }
+
+  /*
+   * Creative canvas overlays share a translucent surface, border, and shadow.
+   * Callers choose radius, size, and placement; dark mode uses the border to
+   * distinguish adjacent surfaces.
+   */
+  .canvas-island {
+    @apply border border-black/8 bg-surface/85 backdrop-blur-md;
+    @apply dark:border-dark-600;
+    box-shadow:
+      0 1px 2px rgb(15 23 42 / 0.04),
+      0 8px 24px -6px rgb(15 23 42 / 0.1);
+  }
+
+  .dark .canvas-island {
+    box-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.5);
+  }
+
+  /*
+   * Canvas tool buttons use compact icon geometry and neutral hover fills; active
+   * controls use the same primary-tinted emphasis as navigation and segmented
+   * choices.
+   */
+  .canvas-tool-btn {
+    @apply inline-flex h-8 w-8 items-center justify-center rounded-control text-gray-600 transition-colors;
+    @apply hover:bg-surface-hover hover:text-gray-900;
+    @apply disabled:cursor-not-allowed disabled:opacity-40;
+    @apply dark:text-dark-100 dark:hover:text-white;
+  }
+
+  .canvas-tool-btn-active {
+    @apply bg-primary-500/8 text-primary-700 hover:bg-primary-500/15 hover:text-primary-700;
+    @apply dark:text-primary-500 dark:hover:bg-primary-500/15 dark:hover:text-primary-500;
+  }
+
+  /* Vertical dividers separate adjacent canvas tool groups. */
+  .canvas-tool-divider {
+    @apply mx-0.5 h-5 w-px bg-black/8 dark:bg-dark-600;
+  }
+
+  /*
+   * Teleported row action menus use a fixed shared rounded-control shell with 6px
+   * inset padding; callers supply width and scrolling. The action-menu-content hook
+   * identifies their content for outside-click handling.
+   */
+  .action-menu {
+    @apply fixed z-action-menu rounded-control p-1.5;
+    @apply bg-surface shadow-lg ring-1 ring-black/8;
+    @apply dark:ring-dark-600;
+  }
+
+  /*
+   * Modals divide a bounded panel into fixed header and footer regions around a
+   * scrolling body.
+   */
+  .modal-overlay {
+    @apply fixed inset-0 z-modal;
+    background-color: var(--overlay-bg);
+    @apply backdrop-blur-sm;
+    @apply flex items-center justify-center p-2 sm:p-4;
+  }
+
+  .modal-content {
+    @apply w-full;
+    @apply max-h-[95vh] sm:max-h-[90vh];
+    @apply bg-surface;
+    @apply rounded-surface shadow-2xl sm:rounded-dialog;
+    @apply border border-black/8 dark:border-dark-600;
+    @apply flex flex-col;
+  }
+
+  /*
+   * Header, body, and footer read as one surface separated by spacing. Their dividers
+   * stay transparent until BaseDialog marks hidden content above or below the scroll
+   * region.
+   */
+  .modal-header {
+    @apply border-b border-transparent px-4 pb-2 pt-4;
+    @apply sm:px-6 sm:pb-3 sm:pt-6;
+    @apply flex items-center justify-between;
+    @apply flex-shrink-0;
+    transition: border-color var(--motion-fast) var(--motion-ease);
+  }
+
+  .modal-content[data-overflow-top] > .modal-header {
+    @apply border-black/6 dark:border-dark-700;
+  }
+
+  .modal-title {
+    @apply text-lg font-semibold text-ink;
+  }
+
+  .modal-body {
+    @apply px-4 py-2;
+    @apply sm:px-6;
+    @apply flex-1 overflow-y-auto;
+  }
+
+  /* Without a footer, the body supplies the panel's bottom padding itself. */
+  .modal-body:not(.modal-body-flush):last-child {
+    @apply pb-4 sm:pb-6;
+  }
+
+  .modal-footer {
+    @apply border-t border-transparent px-4 pb-4 pt-3;
+    @apply sm:px-6 sm:pb-6 sm:pt-4;
+    @apply flex items-center justify-end gap-3;
+    @apply flex-shrink-0;
+    transition: border-color var(--motion-fast) var(--motion-ease);
+  }
+
+  .modal-content[data-overflow-bottom] > .modal-footer {
+    @apply border-black/6 dark:border-dark-700;
+  }
+
+  /*
+   * The modal-open body class locks document scrolling while an owning modal holds
+   * that state.
+   */
+  body.modal-open {
+    overflow: hidden;
+  }
+}
+
+/*
+ * Vue transition classes remain outside Tailwind layers so production CSS includes
+ * classes applied dynamically during component enter and leave operations.
+ */
+/* @project-doc docs/architecture/frontend_ui_conventions.md#ui_motion */
+.fade-enter-active,
+.fade-slow-enter-active,
+.modal-enter-active,
+.pop-fade-enter-active {
+  transition: opacity var(--motion-fast) var(--motion-ease);
+}
+
+.fade-leave-active,
+.fade-slow-leave-active,
+.modal-leave-active,
+.pop-fade-leave-active {
+  transition: opacity var(--motion-exit) var(--motion-ease-exit);
+  pointer-events: none;
+}
+
+.fade-enter-from,
+.fade-leave-to,
+.fade-slow-enter-from,
+.fade-slow-leave-to,
+.modal-enter-from,
+.modal-leave-to,
+.pop-fade-enter-from,
+.pop-fade-leave-to {
+  opacity: 0;
+}
+
+/*
+ * The entering wrapper and panel use matching durations so Vue observes the panel
+ * animation lifetime; leaving transitions use the shared exit duration.
+ */
+.modal-enter-active,
+.pop-fade-enter-active {
+  transition-duration: var(--motion-layout);
+}
+
+.modal-enter-active .modal-content,
+.modal-enter-active .auth-dialog-content,
+.pop-fade-enter-active > section {
+  transition: transform var(--motion-layout) var(--motion-ease);
+}
+
+.modal-leave-active .modal-content,
+.modal-leave-active .auth-dialog-content,
+.pop-fade-leave-active > section {
+  transition: transform var(--motion-exit) var(--motion-ease-exit);
+}
+
+.modal-enter-from .modal-content,
+.modal-leave-to .modal-content,
+.modal-enter-from .auth-dialog-content,
+.modal-leave-to .auth-dialog-content,
+.pop-fade-enter-from > section,
+.pop-fade-leave-to > section {
+  transform: scale(0.98);
+}
+
+/*
+ * Floating placement follows the anchor immediately; opacity and short displacement
+ * animate the visible panel while its positioning remains responsive to layout
+ * changes.
+ */
+.dropdown-fade-enter-active,
+.pop-float-enter-active,
+.motion-list-enter-active {
+  transition:
+    opacity var(--motion-normal) var(--motion-ease),
+    transform var(--motion-normal) var(--motion-ease);
+}
+
+.dropdown-fade-leave-active,
+.pop-float-leave-active,
+.motion-list-leave-active {
+  transition:
+    opacity var(--motion-exit) var(--motion-ease-exit),
+    transform var(--motion-exit) var(--motion-ease-exit);
+  pointer-events: none;
+}
+
+.dropdown-fade-enter-from,
+.dropdown-fade-leave-to {
+  opacity: 0;
+  transform: translateY(var(--dropdown-shift, calc(-1 * var(--motion-shift))));
+}
+
+.pop-float-enter-from,
+.pop-float-leave-to {
+  opacity: 0;
+  transform: translateY(var(--pop-shift, var(--motion-shift)));
+}
+
+.motion-list-enter-from,
+.motion-list-leave-to {
+  opacity: 0;
+  transform: translateY(var(--motion-shift));
+}
+
+.motion-list-move {
+  transition: transform var(--motion-normal) var(--motion-ease);
+}
+
+/*
+ * Detach leaving list items from flow while keeping their measured width, allowing
+ * remaining items to move as the exit animation finishes.
+ */
+.motion-list-leave-active {
+  position: absolute;
+  width: var(--motion-list-width);
+}
+
+/*
+ * The grid row animates between natural height and zero; minimum-height overrides
+ * allow its inner content to shrink while movement clips overflow.
+ */
+.motion-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  min-width: 0;
+}
+
+.motion-collapse-inner {
+  min-height: 0;
+  min-width: 0;
+}
+
+.motion-collapse-moving > .motion-collapse-inner {
+  overflow: hidden;
+}
+
+.collapse-enter-active,
+.collapse-leave-active {
+  transition:
+    grid-template-rows var(--motion-layout) var(--motion-ease),
+    opacity var(--motion-layout) var(--motion-ease);
+}
+
+.collapse-enter-from,
+.collapse-leave-to {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+/*
+ * Leaving nodes remain painted during their exit but reject pointer input; owning
+ * components use inert to handle keyboard interaction during that lifetime.
+ */
+.collapse-leave-active,
+.modal-leave-active *,
+.pop-fade-leave-active *,
+.motion-list-leave-active * {
+  pointer-events: none;
+}
+
+/*
+ * Shorten shared motion and remove displacement when reduced motion is requested;
+ * the minimal duration retains transition completion events used by component
+ * cleanup.
+ */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast: 1ms;
+    --motion-normal: 1ms;
+    --motion-layout: 1ms;
+    --motion-shift: 0px;
+  }
+
+  html {
+    scroll-behavior: auto;
+  }
+
+  .modal-enter-from .modal-content,
+  .modal-leave-to .modal-content,
+  .modal-enter-from .auth-dialog-content,
+  .modal-leave-to .auth-dialog-content,
+  .pop-fade-enter-from > section,
+  .pop-fade-leave-to > section,
+  .pop-float-enter-from,
+  .pop-float-leave-to {
+    transform: none;
+  }
+}
+
+@layer components {
+  /*
+   * Site headers use opaque chrome surfaces matching the sidebar so scrolled
+   * page content never bleeds through navigation controls.
+   */
+  .site-header {
+    @apply bg-surface dark:bg-surface-canvas;
+  }
+
+  /* Dark navigation uses the same subdued border for both page divisions. */
+  .dark .site-header,
+  .dark .sidebar {
+    @apply border-dark-800;
+  }
+
+  .sidebar {
+    @apply fixed bottom-0 left-0 z-sidebar;
+    width: var(--sidebar-w);
+    @apply bg-surface dark:bg-surface-canvas;
+    @apply border-r border-black/6;
+    @apply flex flex-col;
+    @apply transition-transform duration-layout;
+    transition-property: width, transform;
+    top: var(--header-h);
+  }
+
+  .sidebar-nav {
+    @apply flex-1 overflow-y-auto px-3 py-4;
+  }
+
+  /*
+   * Container width controls time labels so narrow control groups keep compact
+   * buttons while wider containers display their descriptive labels beside the
+   * values.
+   */
+  .time-controls {
+    container-type: inline-size;
+  }
+
+  .time-control-label {
+    display: none;
+  }
+
+  @container (min-width: 460px) {
+    .time-control-label {
+      display: inline;
+    }
+  }
+
+  .sidebar-link {
+    @apply flex h-9 items-center gap-3 rounded-control py-1.5;
+    /*
+     * Expanded sidebar links use grid-based horizontal padding; the component's
+     * collapsed-link rule overrides it to center icons in the narrower rail.
+     */
+    @apply px-4;
+    @apply overflow-hidden;
+    @apply text-sm font-medium;
+    @apply text-ink-ui;
+    @apply transition duration-fast;
+    @apply hover:bg-surface-hover;
+    @apply hover:text-primary-700 dark:hover:text-primary-500;
+  }
+
+  .sidebar-link-active {
+    /*
+     * Active navigation combines a primary-tinted background with primary text.
+     * Hover repeats the resting colors, overriding the link hover tint, so a selected
+     * item does not change under the pointer.
+     */
+    @apply bg-primary-100 dark:bg-primary-500/8;
+    @apply text-primary-700 dark:text-primary-500;
+    @apply hover:bg-primary-100 dark:hover:bg-primary-500/8;
+  }
+
+  .sidebar-section {
+    @apply mb-6;
+  }
+
+  .sidebar-section-title {
+    @apply mb-2 px-3;
+    @apply text-xs font-semibold tracking-wider;
+    @apply text-ink-secondary;
+  }
+
+  /* Page headings share title sizing, description color, and vertical separation. */
+  .page-header {
+    @apply mb-6;
+  }
+
+  .page-title {
+    @apply text-2xl font-bold text-ink;
+  }
+
+  .page-description {
+    @apply mt-1 text-sm text-ink-secondary;
+  }
+
+  /*
+   * Empty states center a bare 24px muted icon above compact neutral copy without
+   * a decorative icon backdrop box. Compact mode tightens vertical padding for
+   * fixed-height charts, table cells, and modal data lists.
+   */
+  .empty-state {
+    @apply flex flex-col items-center justify-center gap-2 px-4 py-10;
+    @apply text-center;
+  }
+
+  .empty-state-compact {
+    @apply py-6;
+  }
+
+  /*
+   * EmptyState renders its icon bare inside this wrapper; slotted icons normalize
+   * to 24px and inherit the shared muted foreground colors in both themes.
+   */
+  .empty-state-media {
+    @apply inline-flex items-center justify-center text-gray-300 dark:text-dark-600;
+  }
+
+  .empty-state-media svg,
+  .dark .empty-state-media svg {
+    width: 1.5rem;
+    height: 1.5rem;
+    color: inherit;
+  }
+
+  .empty-state-icon {
+    @apply text-gray-300 dark:text-dark-600;
+  }
+
+  .empty-state-title {
+    @apply text-sm font-normal text-ink-secondary;
+  }
+
+  .empty-state-title-strong {
+    @apply font-medium text-ink;
+  }
+
+  .empty-state-description {
+    @apply max-w-sm text-xs text-ink-secondary;
+  }
+
+  /* Loading indicators share spinner and skeleton treatments. */
+  .spinner {
+    @apply h-5 w-5 rounded-full border-2 border-current border-t-transparent;
+    @apply animate-spin;
+  }
+
+  /*
+   * Reduced-motion preferences stop spinner animation while retaining the static
+   * shape, allowing loading feedback to remain visible without continuous rotation.
+   */
+  @media (prefers-reduced-motion: reduce) {
+    html .spinner,
+    html .animate-spin {
+      animation: none;
+    }
+  }
+
+  .skeleton {
+    /*
+     * Skeleton blocks communicate content shape with the strong neutral fill and
+     * disable their pulse animation when the user prefers reduced motion.
+     */
+    @apply animate-pulse rounded-compact bg-surface-strong motion-reduce:animate-none;
+  }
+
+  /* Dividers separate content groups with a shared neutral hairline. */
+  .divider {
+    @apply my-4 h-px bg-gray-200 dark:bg-white/8;
+  }
+
+  /* Segmented controls coordinate item styles with the moving selected background. */
+  /*
+   * The segmented directive positions the selected background, and callers supply
+   * dimensions. A ring separates the selected item from its recessed track surface.
+   */
+  .segmented {
+    @apply relative inline-flex rounded-control border border-black/8 bg-surface-subtle p-0.5;
+    @apply dark:border-dark-600;
+    /*
+     * Subtract the one-pixel border and two-pixel padding from the track radius so
+     * the selected background follows a concentric inner curve.
+     */
+    --segmented-item-radius: calc(var(--radius-control) - 3px);
+  }
+
+  .segmented-item {
+    @apply relative font-medium transition-colors duration-fast;
+    border-radius: var(--segmented-item-radius);
+    @apply text-ink-secondary hover:text-ink-ui dark:hover:text-white;
+  }
+
+  .segmented-item-active {
+    @apply bg-surface text-ink-ui shadow-sm ring-1 ring-gray-300;
+    @apply hover:text-ink-ui dark:bg-surface-strong dark:text-white dark:ring-dark-600 dark:hover:text-white;
+  }
+
+  /*
+   * The ready marker enables one shared moving background. The directive positions
+   * it at the selected item before exposing it, preventing movement from an
+   * unrelated origin.
+   */
+  .segmented[data-segmented-ready]::before {
+    content: '';
+    @apply pointer-events-none absolute left-0 top-0 bg-surface shadow-sm ring-1 ring-gray-300;
+    @apply dark:bg-surface-strong dark:ring-dark-600;
+    border-radius: var(--segmented-item-radius);
+    width: var(--segmented-width);
+    height: var(--segmented-height);
+    transform: translate(var(--segmented-x), var(--segmented-y));
+    transition:
+      transform var(--motion-normal) var(--motion-ease),
+      width var(--motion-normal) var(--motion-ease),
+      height var(--motion-normal) var(--motion-ease);
+  }
+
+  .segmented[data-segmented-ready] > .segmented-item-active {
+    background-color: transparent;
+    box-shadow: none;
+  }
+
+  /* Progress bars animate fill width within a clipped track. */
+  .progress {
+    @apply h-2 overflow-hidden rounded-full bg-surface-strong;
+  }
+
+  .progress-bar {
+    @apply h-full bg-gradient-to-r from-primary-500 to-primary-300;
+    @apply transition-[width,background-color] duration-layout;
+  }
+
+  /* Inline and block code use monospace text with separate surface and scrolling rules. */
+  .code {
+    @apply font-mono text-sm;
+    @apply bg-primary-100 dark:bg-primary-600/10;
+    @apply rounded-compact px-1.5 py-0.5;
+    @apply text-primary-700 dark:text-primary-300;
+  }
+
+  .code-block {
+    @apply font-mono text-sm;
+    @apply bg-surface-inverse text-gray-100;
+    @apply dark:border dark:border-dark-600;
+    @apply overflow-x-auto rounded-surface p-4;
+  }
+
+  /* ============ Tour Description ============ */
+  .tour-step-description {
+    @apply space-y-3 text-sm leading-relaxed text-gray-700 dark:text-gray-200;
+  }
+
+  .tour-step-description ul {
+    @apply list-disc pl-5;
+  }
+
+  .tour-step-description ol {
+    @apply list-decimal pl-5;
+  }
+
+  .tour-step-description li + li {
+    @apply mt-1;
+  }
+
+  .tour-info-box {
+    @apply rounded-control border-l-4 border-blue-500 bg-blue-50 px-3 py-2 text-xs text-blue-900;
+    @apply dark:border-blue-400 dark:bg-blue-950/40 dark:text-blue-200;
+  }
+
+  .tour-success-box {
+    @apply rounded-control border-l-4 border-emerald-500 bg-emerald-50 px-3 py-2 text-xs text-emerald-900;
+    @apply dark:border-emerald-400 dark:bg-emerald-950/40 dark:text-emerald-200;
+  }
+
+  .tour-warning-box {
+    @apply rounded-control border-l-4 border-amber-500 bg-amber-50 px-3 py-2 text-xs text-amber-900;
+    @apply dark:border-amber-400 dark:bg-amber-950/40 dark:text-amber-200;
+  }
+
+  .tour-error-box {
+    @apply rounded-control border-l-4 border-red-500 bg-red-50 px-3 py-2 text-xs text-red-900;
+    @apply dark:border-red-400 dark:bg-red-950/40 dark:text-red-200;
+  }
+
+  /* Table scrolling coordinates internal overflow with surrounding page scrolling. */
+  /*
+   * Disable horizontal boundary effects on table regions while allowing vertical
+   * scroll to continue into the surrounding page at the region's top or bottom.
+   */
+  table,
+  :where(.table-wrapper, .table-container, .table-scroll-container),
+  :where(.overflow-auto, .overflow-x-auto, .overflow-y-auto):has(table) {
+    overscroll-behavior-x: none;
+    overscroll-behavior-y: auto;
+  }
+
+  /* The default table wrapper scrolls horizontally when its content exceeds its width. */
+  .table-wrapper {
+    overflow-x: auto;
+  }
+
+  /* Sticky table headers use cell borders for row separation. */
+  .table-wrapper thead.sticky {
+    box-shadow: none;
+  }
+}
+
+@layer utilities {
+  /* The shared enabled toggle color uses the application primary blue. */
+  .toggle-active {
+    background-color: rgb(18, 167, 232);
+  }
+
+  /*
+   * Legacy gray-500 helpers follow text-ink-secondary in light mode.
+   * Wrapping html:not(.dark) in :where() keeps specificity at (0,1,0) so
+   * hover:text-* and focus:text-* utilities continue to override it cleanly.
+   */
+  :where(html:not(.dark)) .text-gray-500 {
+    color: var(--ink-secondary);
+  }
+
+  /*
+   * Dark surfaces suppress broad decorative shadows while retaining ring layers;
+   * later dropdown and modal rules restore shadows for floating panels.
+   */
+  .dark [class*='shadow-'] {
+    --tw-shadow: 0 0 #0000 !important;
+    --tw-shadow-colored: 0 0 #0000 !important;
+    box-shadow:
+      var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow) !important;
+  }
+
+  .dark .card,
+  .dark .glass-card,
+  .dark .card-glass {
+    box-shadow: none !important;
+  }
+
+  .dark .dropdown,
+  .dark .modal-content,
+  .dark .dialog-container {
+    box-shadow:
+      0 4px 12px rgba(0, 0, 0, 0.4),
+      0 12px 32px rgba(0, 0, 0, 0.3) !important;
+  }
+
+  /*
+   * Global page shells and decorative backdrops share the page background token,
+   * keeping their surfaces consistent across light and dark themes.
+   */
+  .ba-theme-shell {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: clip;
+    background: var(--page-bg);
+  }
+
+  .ba-theme-backdrop {
+    overflow: hidden;
+    background: var(--page-bg);
+  }
+
+  .ba-theme-backdrop::before {
+    content: none;
+  }
+
+  .dark .ba-theme-backdrop::before {
+    content: none;
+  }
+
+  /* Text gradients clip the primary-to-accent fill to glyphs. */
+  .text-gradient {
+    @apply bg-gradient-to-r from-primary-500 to-accent-500 bg-clip-text text-transparent;
+  }
+
+  /*
+   * Dialog panels and nested scroll regions hide native scrollbar tracks while
+   * retaining their overflow behavior for wheel, touch, and keyboard navigation.
+   */
+  .scrollbar-hide,
+  .modal-content,
+  .modal-content * {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .scrollbar-hide::-webkit-scrollbar,
+  .modal-content::-webkit-scrollbar,
+  .modal-content *::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Safe-area utilities reserve device insets above and below edge-aligned content. */
+  .safe-top {
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}

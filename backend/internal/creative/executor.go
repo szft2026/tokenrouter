@@ -1,0 +1,201 @@
+package creative
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	gatewayimage "github.com/TokenFlux/TokenRouter/internal/gateway/image"
+	"github.com/TokenFlux/TokenRouter/internal/protocol"
+	"github.com/TokenFlux/TokenRouter/internal/provider/modelrules"
+	"github.com/TokenFlux/TokenRouter/internal/routing"
+	"github.com/TokenFlux/TokenRouter/internal/routing/accessview"
+)
+
+// executor.go admits an image provider slot for a queued creative task.
+// Preparation validates the current group and records the expected model.
+// The shared runner checks the group policy again with the loaded inputs
+// before dispatching either the initial provider or a failover candidate.
+
+// ExecutionGroup supplies current model policy and protocol settings for
+// provider selection.
+type ExecutionGroup struct {
+	// current group model admission policy
+	RoutingPolicy accessview.GroupRoutingPolicy
+	// AllowsProtocol checks which client entries remain available on this group.
+	AllowsProtocol func(protocol.ProtocolID) bool
+	// ConfigureContext binds the selected entry, forced platform, and precomputed
+	// routes for scheduling so execution reuses the prepared snapshot.
+	ConfigureContext func(context.Context, gatewayimage.OperationRoute, CreativeRun, string, protocol.ImageIntent) context.Context
+}
+
+// Selection binds one provider admission to its model and execution callbacks.
+// Only an acquired selection transfers a slot to the worker.
+type Selection struct {
+	ProviderID        int64
+	Platform          string
+	Acquired, Waiting bool
+	Release           func()
+	Resolve           func(context.Context, string) (modelrules.Resolution, error)
+	CheckOptions      func(context.Context, CreativeRun, gatewayimage.TaskPayload) bool
+	ExecuteAttempt    func(context.Context, CreativeRun, gatewayimage.TaskPayload) (*gatewayimage.ExecuteResult, error)
+}
+
+// Executor prepares current group rules and provider capacity for creative
+// execution attempts.
+type Executor struct {
+	MaxOutputBytes int64 // per-file limit shared with the platform adapters
+	// shared model attribute resolution service
+	Attributes *routing.ModelAttributeService
+	// required current group rules reader
+	Group func(context.Context, int64) (*ExecutionGroup, error)
+	// Select uses the allowed entry in ctx and the requested platform.
+	// A nil result skips an unavailable platform.
+	Select  func(context.Context, string, CreativeRun) (*Selection, error)
+	Timeout time.Duration // per-attempt execution time budget
+}
+
+// preparedExecution holds the accepted slot's dispatch callback and limits.
+type preparedExecution struct {
+	execute        func(context.Context, CreativeRun, gatewayimage.TaskPayload) (*gatewayimage.ExecuteResult, error)
+	maxOutputBytes int64
+	timeout        time.Duration
+}
+
+// Prepare checks group policy and acquires one eligible image provider. Rejected
+// slots are released immediately. If only waiting selections remain, the worker
+// requeues the task without consuming an execution attempt.
+// @project-doc docs/domains/creative_studio.md#creative_model_policy
+func (e *Executor) Prepare(ctx context.Context, run CreativeRun, payload gatewayimage.TaskPayload) (*CreativeExecution, error) {
+	if e == nil {
+		return nil, errors.New("creative executor is not configured")
+	}
+	if e.Group == nil {
+		return nil, errors.New("creative group repository is not configured")
+	}
+	ctx = routing.WithModelAttributes(ctx, e.Attributes)
+	group, err := e.Group(ctx, run.GroupID)
+	if err != nil || group == nil {
+		return nil, gatewayimage.NonRetryableError("creative group %d policy is unavailable", run.GroupID)
+	}
+	policy := newGroupModelPolicy(group.RoutingPolicy)
+	groupModel, allowed := policy.resolve(run.Model)
+	if !allowed {
+		return nil, gatewayimage.NonRetryableError("creative model %s is restricted by group %d", run.Model, run.GroupID)
+	}
+	intent := gatewayimage.ImageOperationIntent(run.Operation)
+	intent.References = len(payload.Sources)
+	intent.GIF = run.FrameCount > 0 || gatewayimage.OutputFormatFromMIME(run.ResponseMIMEType) == "gif"
+	var lastErr error
+	waiting := false
+	routes := ExecutionRoutes(ctx, run, groupModel, payload.ThinkingLevel, group.AllowsProtocol)
+	routesCtx := gatewayimage.WithExecutionRoutes(ctx, routes)
+	for _, route := range routes {
+		if e.Select == nil {
+			break
+		}
+		selectionCtx := routesCtx
+		if group.ConfigureContext != nil {
+			selectionCtx = group.ConfigureContext(routesCtx, route, run, groupModel, intent)
+		}
+		selection, selectErr := e.Select(selectionCtx, route.Platform, run)
+		if selectErr != nil {
+			lastErr = selectErr
+			continue
+		}
+		if selection == nil {
+			continue
+		}
+		if !selection.Acquired {
+			waiting = waiting || selection.Waiting
+			continue
+		}
+		resolved, err := selection.Resolve(selectionCtx, groupModel)
+		model := resolved.Target.Model
+		if err != nil || model == "" || selection.Platform != route.Platform || !policy.allowsUpstream(model) {
+			if selection.Release != nil {
+				selection.Release()
+			}
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			lastErr = gatewayimage.NonRetryableError("creative upstream model %s is unavailable for group %d", model, run.GroupID)
+			continue
+		}
+		if selection.CheckOptions != nil && !selection.CheckOptions(selectionCtx, run, payload) {
+			if selection.Release != nil {
+				selection.Release()
+			}
+			lastErr = gatewayimage.NonRetryableError("creative provider %d does not support the requested options", selection.ProviderID)
+			continue
+		}
+		referenceModel := resolved.ReferenceModel
+		if referenceModel == "" {
+			referenceModel = resolved.Target.AttributeModel
+		}
+		return &CreativeExecution{
+			ProviderID:     selection.ProviderID,
+			Platform:       selection.Platform,
+			UpstreamModel:  model,
+			ReferenceModel: referenceModel,
+			ReleaseFunc:    selection.Release,
+			Target:         &preparedExecution{execute: selection.ExecuteAttempt, timeout: e.Timeout, maxOutputBytes: e.MaxOutputBytes},
+		}, nil
+	}
+	if waiting {
+		return nil, gatewayimage.ErrExecutionPending
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, gatewayimage.NonRetryableError("no compatible creative provider available for group %d model %s", run.GroupID, run.Model)
+}
+
+// IsRetryable returns the creative worker retry classification for the
+// supplied execution error.
+func (e *Executor) IsRetryable(err error) bool { return gatewayimage.IsRetryableError(err) }
+
+// ExecutionRoutes orders authorized entries for both preparation and retries.
+// A saved platform is a preference within the currently compatible routes.
+func ExecutionRoutes(ctx context.Context, run CreativeRun, groupModel, thinkingLevel string, allows func(protocol.ProtocolID) bool) []gatewayimage.OperationRoute {
+	return gatewayimage.ExecutionRoutes(ctx, run.Task(), groupModel, thinkingLevel, allows)
+}
+
+// Execute applies the worker timeout and validates the final image once.
+// The runner owns provider selection, slot release, and scheduler feedback.
+func (t *preparedExecution) Execute(ctx context.Context, run CreativeRun, payload gatewayimage.TaskPayload) (*gatewayimage.ExecuteResult, error) {
+	if t == nil || t.execute == nil {
+		return nil, errors.New("creative execution handler is not configured")
+	}
+	timeout := t.timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	run.RequestedOutputCount = 1
+	result, err := t.execute(ctx, run, payload)
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, gatewayimage.NonRetryableError("creative executor returned no result")
+	}
+	if result.Lost != nil {
+		// A completed stream can provide billing evidence without a deliverable
+		// file. A GIF still needs a verified count before frame-based charging.
+		if run.FrameCount > 0 && result.Lost.FrameCount <= 0 {
+			return nil, gatewayimage.ErrOutcomeUnknown
+		}
+		return result, nil
+	}
+	result.Outputs, err = normalizeCreativeOutputs(result.Outputs, t.maxOutputBytes)
+	if err != nil {
+		return nil, err
+	}
+	if run.FrameCount > 0 && result.Outputs[0].Mime != "image/gif" {
+		return nil, CreativeImageResultError("INVALID_IMAGE_RESPONSE", "platform did not return GIF output")
+	}
+	return result, nil
+}

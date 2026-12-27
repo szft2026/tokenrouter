@@ -1,0 +1,611 @@
+package httpapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/TokenFlux/TokenRouter/internal/billing"
+	"github.com/TokenFlux/TokenRouter/internal/identity"
+	"github.com/TokenFlux/TokenRouter/internal/infra/telemetry/logging"
+	infraerrors "github.com/TokenFlux/TokenRouter/internal/pkg/apperror"
+	"github.com/TokenFlux/TokenRouter/internal/pkg/logredact"
+	"github.com/TokenFlux/TokenRouter/internal/pkg/oauthpkce"
+	response "github.com/TokenFlux/TokenRouter/internal/server/httpx"
+)
+
+// linuxdo_oauth.go handles LinuxDo browser authorization, account
+// continuation, and callback redirects.
+// LinuxDo login uses the stable provider subject for account identity and a
+// synthetic email for binding, while a provider email remains a compatibility
+// hint. Start captures browser proof, login or current-user intent, and
+// optional PKCE material; callback verifies that state before asking the
+// identity flow to select an account.
+//
+// Existing provider ownership becomes a pending login target, and current-user
+// binding retains its signed target cookie. A real-email match or local email
+// policy selects account choice instead of establishing ownership from that
+// hint. Eligible direct signup saves its provider binding before delivering
+// credentials in a fragment; invitation-required results continue in pending
+// state. Redirect helpers also retain compatibility handling for encoded local
+// paths and byte-bounded fragment values.
+
+// LinuxDo browser cookie values, intent labels, fragment bounds, and local
+// defaults carry authorization state and the selected account continuation
+// through provider navigation.
+const (
+	LinuxDoOAuthCookiePath         = "/api/v1/auth/oauth/linuxdo"
+	LinuxDoOAuthStateCookieName    = "linuxdo_oauth_state"     // LinuxDo authorization state cookie
+	LinuxDoOAuthVerifierCookie     = "linuxdo_oauth_verifier"  // LinuxDo PKCE verifier cookie
+	LinuxDoOAuthRedirectCookie     = "linuxdo_oauth_redirect"  // LinuxDo local return cookie
+	LinuxDoOAuthIntentCookieName   = "linuxdo_oauth_intent"    // LinuxDo account intent cookie
+	LinuxDoOAuthBindUserCookieName = "linuxdo_oauth_bind_user" // signed target account cookie
+	LinuxDoOAuthCookieMaxAgeSec    = 10 * 60                   // seconds
+	LinuxDoOAuthDefaultRedirectTo  = "/dashboard"
+	LinuxDoOAuthDefaultFrontendCB  = "/auth/linuxdo/callback"
+
+	LinuxDoOAuthMaxFragmentValueLen = 512 // bytes
+)
+
+// LinuxDoHandler manages subject-based LinuxDo login and browser current-user
+// binding continuations.
+type LinuxDoHandler struct {
+	*PendingHandler                                                             // shared browser pending authentication
+	binding         *OAuthBindHandler                                           // signed current-account binding helper
+	client          identity.LinuxDoOAuthClient                                 // LinuxDo authorization and profile client
+	loadConfig      func(context.Context) (identity.LinuxDoOAuthOptions, error) // current LinuxDo configuration callback
+}
+
+// NewLinuxDoHandler retains shared pending and binding handlers, provider
+// client, and configuration reader. Initialize dependencies for the registered
+// login and binding paths before serving authorization requests.
+func NewLinuxDoHandler(p *PendingHandler, b *OAuthBindHandler, client identity.LinuxDoOAuthClient, load func(context.Context) (identity.LinuxDoOAuthOptions, error)) *LinuxDoHandler {
+	return &LinuxDoHandler{p, b, client, load}
+}
+
+// LinuxDoOAuthStart checks applicable action CAPTCHA and records browser state
+// before returning the authorize URL. It normalizes intent, captures signup
+// context, and signs the current-account target when binding is selected.
+//
+// A browser key replaces prior pending-session proof, and configured PKCE
+// generates a verifier cookie with the matching S256 challenge. Return paths
+// use the validated local default when unusable. Cookies are emitted before
+// later binding, PKCE, or URL construction can fail, so a failed start can
+// leave partial browser state. POST receives the authorize URL as JSON; other
+// accepted methods redirect.
+func (h *LinuxDoHandler) LinuxDoOAuthStart(c *gin.Context) {
+	if !h.RequireActionCaptchaForOAuthLoginStart(c) {
+		return
+	}
+	cfg, err := h.loadConfig(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	state, err := oauthpkce.Verifier()
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_STATE_GEN_FAILED", "failed to generate oauth state").WithCause(err))
+		return
+	}
+
+	redirectTo := SanitizeFrontendRedirectPath(c.Query("redirect"))
+	if redirectTo == "" {
+		redirectTo = LinuxDoOAuthDefaultRedirectTo
+	}
+
+	browserSessionKey, err := oauthpkce.Verifier()
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_BROWSER_SESSION_GEN_FAILED", "failed to generate oauth browser session").WithCause(err))
+		return
+	}
+
+	secureCookie := response.IsRequestHTTPS(c)
+	// Replace browser proof and expire its prior pending token beside the new
+	// LinuxDo start context. Binding and PKCE work follows, so its failures can
+	// leave these already emitted cookie headers.
+	LinuxDoSetCookie(c, LinuxDoOAuthStateCookieName, EncodeCookieValue(state), LinuxDoOAuthCookieMaxAgeSec, secureCookie)
+	LinuxDoSetCookie(c, LinuxDoOAuthRedirectCookie, EncodeCookieValue(redirectTo), LinuxDoOAuthCookieMaxAgeSec, secureCookie)
+	intent := NormalizeOAuthIntent(c.Query("intent"))
+	LinuxDoSetCookie(c, LinuxDoOAuthIntentCookieName, EncodeCookieValue(intent), LinuxDoOAuthCookieMaxAgeSec, secureCookie)
+	CaptureOAuthPromoCode(c, secureCookie)
+	SetOAuthPendingBrowserCookie(c, browserSessionKey, secureCookie)
+	ClearOAuthPendingSessionCookie(c, secureCookie)
+	if intent == identity.OAuthIntentBindCurrentUser {
+		bindCookieValue, err := h.binding.BuildOAuthBindUserCookieFromContext(c)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		LinuxDoSetCookie(c, LinuxDoOAuthBindUserCookieName, EncodeCookieValue(bindCookieValue), LinuxDoOAuthCookieMaxAgeSec, secureCookie)
+	} else {
+		LinuxDoClearCookie(c, LinuxDoOAuthBindUserCookieName, secureCookie)
+	}
+
+	codeChallenge := ""
+	if cfg.UsePKCE {
+		verifier, err := oauthpkce.Verifier()
+		if err != nil {
+			response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_PKCE_GEN_FAILED", "failed to generate pkce verifier").WithCause(err))
+			return
+		}
+		codeChallenge = oauthpkce.Challenge(verifier)
+		LinuxDoSetCookie(c, LinuxDoOAuthVerifierCookie, EncodeCookieValue(verifier), LinuxDoOAuthCookieMaxAgeSec, secureCookie)
+	}
+
+	redirectURI := strings.TrimSpace(cfg.RedirectURL)
+	if redirectURI == "" {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_CONFIG_INVALID", "oauth redirect url not configured"))
+		return
+	}
+
+	authURL, err := BuildLinuxDoAuthorizeURL(cfg, state, codeChallenge, redirectURI)
+	if err != nil {
+		response.ErrorFrom(c, infraerrors.InternalServer("OAUTH_BUILD_URL_FAILED", "failed to build oauth authorization url").WithCause(err))
+		return
+	}
+
+	RespondOAuthStart(c, authURL)
+}
+
+// LinuxDoOAuthCallback verifies state, browser proof, and configured PKCE
+// before resolving the external subject. Required account dependencies are
+// supplied by handler assembly.
+//
+// The provider real email is retained as compatibility data while the
+// subject-derived synthetic address feeds binding identity. Signed
+// current-user targets and existing provider owners become pending sessions.
+// Otherwise real-email matches or local verification policies require account
+// choice. Eligible direct signup can persist an account and binding before
+// fragment delivery; invitation-required results become pending choice.
+// Callback cleanup is registered after required code/state input, leaving
+// earlier failure cookies until expiry.
+func (h *LinuxDoHandler) LinuxDoOAuthCallback(c *gin.Context) {
+	cfg, cfgErr := h.loadConfig(c.Request.Context())
+	if cfgErr != nil {
+		response.ErrorFrom(c, cfgErr)
+		return
+	}
+
+	frontendCallback := strings.TrimSpace(cfg.FrontendRedirectURL)
+	if frontendCallback == "" {
+		frontendCallback = LinuxDoOAuthDefaultFrontendCB
+	}
+
+	if providerErr := strings.TrimSpace(c.Query("error")); providerErr != "" {
+		RedirectOAuthError(c, frontendCallback, "provider_error", providerErr, c.Query("error_description"))
+		return
+	}
+
+	code := strings.TrimSpace(c.Query("code"))
+	state := strings.TrimSpace(c.Query("state"))
+	if code == "" || state == "" {
+		RedirectOAuthError(c, frontendCallback, "missing_params", "missing code/state", "")
+		return
+	}
+
+	secureCookie := response.IsRequestHTTPS(c)
+	// Once code and state are present, expire LinuxDo callback and promotion
+	// cookies on every later exit. Pending browser proof remains available for
+	// the continuation created by successful resolution.
+	defer func() {
+		LinuxDoClearCookie(c, LinuxDoOAuthStateCookieName, secureCookie)
+		LinuxDoClearCookie(c, LinuxDoOAuthVerifierCookie, secureCookie)
+		LinuxDoClearCookie(c, LinuxDoOAuthRedirectCookie, secureCookie)
+		LinuxDoClearCookie(c, LinuxDoOAuthIntentCookieName, secureCookie)
+		LinuxDoClearCookie(c, LinuxDoOAuthBindUserCookieName, secureCookie)
+		ClearOAuthPromoCodeCookie(c, secureCookie)
+	}()
+
+	expectedState, err := ReadCookieDecoded(c, LinuxDoOAuthStateCookieName)
+	if err != nil || expectedState == "" || state != expectedState {
+		RedirectOAuthError(c, frontendCallback, "invalid_state", "invalid oauth state", "")
+		return
+	}
+
+	// An unreadable return cookie contributes empty text, then local-path
+	// validation selects the dashboard default. Browser proof is checked
+	// separately and cannot be replaced by that return value.
+	redirectTo, _ := ReadCookieDecoded(c, LinuxDoOAuthRedirectCookie)
+	redirectTo = SanitizeFrontendRedirectPath(redirectTo)
+	if redirectTo == "" {
+		redirectTo = LinuxDoOAuthDefaultRedirectTo
+	}
+	// Read failures produce empty browser proof, so missing or malformed cookies
+	// are rejected before provider exchange and pending state creation.
+	browserSessionKey, _ := ReadOAuthPendingBrowserCookie(c)
+	if strings.TrimSpace(browserSessionKey) == "" {
+		RedirectOAuthError(c, frontendCallback, "missing_browser_session", "missing oauth browser session", "")
+		return
+	}
+	// An unreadable intent has no binding label. Normalization selects login, so
+	// a leftover bind-target cookie cannot by itself select the current-user
+	// binding branch.
+	intent, _ := ReadCookieDecoded(c, LinuxDoOAuthIntentCookieName)
+	intent = NormalizeOAuthIntent(intent)
+
+	codeVerifier := ""
+	if cfg.UsePKCE {
+		// A missing or malformed encoded verifier becomes empty and ends this
+		// callback. Accepted code exchange receives the verifier recorded with the
+		// authorization challenge.
+		codeVerifier, _ = ReadCookieDecoded(c, LinuxDoOAuthVerifierCookie)
+		if codeVerifier == "" {
+			RedirectOAuthError(c, frontendCallback, "missing_verifier", "missing pkce verifier", "")
+			return
+		}
+	}
+
+	redirectURI := strings.TrimSpace(cfg.RedirectURL)
+	if redirectURI == "" {
+		RedirectOAuthError(c, frontendCallback, "config_error", "oauth redirect url not configured", "")
+		return
+	}
+
+	tokenResp, err := h.client.ExchangeCode(c.Request.Context(), cfg, code, redirectURI, codeVerifier)
+	if err != nil {
+		description := ""
+		var exchangeErr *identity.LinuxDoTokenExchangeError
+		if errors.As(err, &exchangeErr) && exchangeErr != nil {
+			// Bound response bodies to two KiB at complete UTF-8 prefixes for logs.
+			logging.LegacyPrintf("handler.linuxdo_oauth",
+				"[LinuxDo OAuth] token exchange failed: status=%d provider_error=%q provider_description=%q body=%s",
+				exchangeErr.StatusCode,
+				exchangeErr.ProviderError,
+				exchangeErr.ProviderDescription,
+				logredact.TruncateUTF8Value(exchangeErr.Body, 2048),
+			)
+			description = exchangeErr.Error()
+		} else {
+			logging.LegacyPrintf("handler.linuxdo_oauth", "[LinuxDo OAuth] token exchange failed: %v", err)
+			description = err.Error()
+		}
+		RedirectOAuthError(c, frontendCallback, "token_exchange_failed", "failed to exchange oauth code", OAuthSingleLine(description))
+		return
+	}
+
+	email, username, subject, displayName, avatarURL, err := h.client.FetchUserInfo(c.Request.Context(), cfg, tokenResp)
+	if err != nil {
+		logging.LegacyPrintf("handler.linuxdo_oauth", "[LinuxDo OAuth] userinfo fetch failed: %v", err)
+		RedirectOAuthError(c, frontendCallback, "userinfo_failed", "failed to fetch user info", "")
+		return
+	}
+	compatEmail := strings.TrimSpace(email)
+
+	// A provider email can collide with a local account and must not establish ownership.
+	// Use a stable subject-derived synthetic email for binding.
+	if subject != "" {
+		email = identity.OAuthLinuxDoSyntheticEmail(subject)
+	}
+	identityKey := identity.PendingAuthIdentityKey{
+		ProviderType:    "linuxdo",
+		ProviderKey:     "linuxdo",
+		ProviderSubject: subject,
+	}
+	upstreamClaims := map[string]any{
+		"email":                  email,
+		"username":               username,
+		"subject":                subject,
+		"suggested_display_name": displayName,
+		"suggested_avatar_url":   avatarURL,
+	}
+	if compatEmail != "" && !strings.EqualFold(strings.TrimSpace(compatEmail), strings.TrimSpace(email)) {
+		upstreamClaims["compat_email"] = compatEmail
+	}
+	if intent == identity.OAuthIntentBindCurrentUser {
+		targetUserID, err := h.binding.ReadOAuthBindUserIDFromCookie(c, LinuxDoOAuthBindUserCookieName)
+		if err != nil {
+			RedirectOAuthError(c, frontendCallback, "invalid_state", "invalid oauth bind target", "")
+			return
+		}
+		if err := h.CreateOAuthPendingSession(c, identity.OAuthPendingDraft{
+			Intent:                 identity.OAuthIntentBindCurrentUser,
+			Identity:               identityKey,
+			TargetUserID:           &targetUserID,
+			ResolvedEmail:          email,
+			RedirectTo:             redirectTo,
+			BrowserSessionKey:      browserSessionKey,
+			UpstreamIdentityClaims: upstreamClaims,
+			CompletionResponse: map[string]any{
+				"redirect": redirectTo,
+			},
+		}); err != nil {
+			RedirectOAuthError(c, frontendCallback, "session_error", "failed to continue oauth bind", "")
+			return
+		}
+		RedirectToFrontendCallback(c, frontendCallback)
+		return
+	}
+
+	existingIdentityUser, err := h.flow.Database.FindOAuthIdentityUser(c.Request.Context(), identityKey)
+	if err != nil {
+		RedirectOAuthError(c, frontendCallback, "session_error", infraerrors.Reason(err), infraerrors.Message(err))
+		return
+	}
+	if existingIdentityUser != nil {
+		if err := h.CreateOAuthPendingSession(c, identity.OAuthPendingDraft{
+			Intent:                 identity.OAuthIntentLogin,
+			Identity:               identityKey,
+			TargetUserID:           &existingIdentityUser.ID,
+			ResolvedEmail:          existingIdentityUser.Email,
+			RedirectTo:             redirectTo,
+			BrowserSessionKey:      browserSessionKey,
+			UpstreamIdentityClaims: upstreamClaims,
+			CompletionResponse: map[string]any{
+				"redirect": redirectTo,
+			},
+		}); err != nil {
+			RedirectOAuthError(c, frontendCallback, "session_error", "failed to continue oauth login", "")
+			return
+		}
+		RedirectToFrontendCallback(c, frontendCallback)
+		return
+	}
+
+	compatEmailUser, err := h.flow.Database.FindLinuxDoCompatEmailUser(c.Request.Context(), compatEmail)
+	if err != nil {
+		RedirectOAuthError(c, frontendCallback, "session_error", infraerrors.Reason(err), infraerrors.Message(err))
+		return
+	}
+	emailVerificationRequired := h != nil && h.authService != nil && h.authService.IsEmailVerifyEnabled(c.Request.Context())
+	forceEmailOnSignup := h.isForceEmailOnThirdPartySignup(c.Request.Context())
+	if compatEmailUser == nil && !emailVerificationRequired && !forceEmailOnSignup {
+		if err := h.ensureBackendModeAllowsNewUserLogin(c.Request.Context()); err != nil {
+			RedirectOAuthError(c, frontendCallback, "session_error", infraerrors.Reason(err), infraerrors.Message(err))
+			return
+		}
+		ctx := c.Request.Context()
+		existingUser, lookupErr := h.flow.Database.FindUserByNormalizedEmail(ctx, email)
+		if lookupErr != nil && !errors.Is(lookupErr, billing.ErrUserNotFound) {
+			RedirectOAuthError(c, frontendCallback, "session_error", infraerrors.Reason(lookupErr), infraerrors.Message(lookupErr))
+			return
+		}
+		wasExisting := lookupErr == nil && existingUser != nil
+		// Create or resolve the account, bind its external subject, then hand off
+		// via a browser-bound pending session instead of placing tokens in a URL
+		// fragment. Any discarded refresh credential is revoked immediately.
+		tokenPair, user, err := h.authService.LoginOrRegisterOAuthWithTokenPairAndPromoCode(ctx, email, username, "", "", ReadOAuthPromoCode(c), "linuxdo")
+		if err == nil {
+			revokeIssued := func() {
+				if tokenPair != nil && strings.TrimSpace(tokenPair.RefreshToken) != "" {
+					_ = h.authService.RevokeRefreshToken(ctx, tokenPair.RefreshToken)
+				}
+			}
+			if err := h.flow.Database.ApplyBinding(ctx, identity.PendingBinding{Session: &identity.PendingAuthSession{
+				Intent:                 identity.OAuthIntentLogin,
+				ProviderType:           identityKey.ProviderType,
+				ProviderKey:            identityKey.ProviderKey,
+				ProviderSubject:        identityKey.ProviderSubject,
+				ResolvedEmail:          email,
+				UpstreamIdentityClaims: upstreamClaims,
+			}, OverrideUserID: &user.ID, ForceBind: true}); err != nil {
+				revokeIssued()
+				if !wasExisting && user != nil && user.ID > 0 {
+					_ = h.authService.RollbackOAuthEmailAccountCreation(ctx, user.ID, "")
+				}
+				RedirectOAuthError(c, frontendCallback, "session_error", "failed to bind oauth identity", "")
+				return
+			}
+			revokeIssued()
+			if err := h.CreateOAuthPendingSession(c, identity.OAuthPendingDraft{
+				Intent:                 identity.OAuthIntentLogin,
+				Identity:               identityKey,
+				TargetUserID:           &user.ID,
+				ResolvedEmail:          user.Email,
+				RedirectTo:             redirectTo,
+				BrowserSessionKey:      browserSessionKey,
+				UpstreamIdentityClaims: upstreamClaims,
+				CompletionResponse: map[string]any{
+					"redirect": redirectTo,
+				},
+			}); err != nil {
+				RedirectOAuthError(c, frontendCallback, "session_error", "failed to continue oauth login", "")
+				return
+			}
+			RedirectToFrontendCallback(c, frontendCallback)
+			return
+		}
+		if !errors.Is(err, identity.ErrOAuthInvitationRequired) {
+			RedirectOAuthError(c, frontendCallback, "session_error", infraerrors.Reason(err), infraerrors.Message(err))
+			return
+		}
+	}
+	if err := h.CreateLinuxDoChoiceSession(
+		c,
+		identityKey,
+		email,
+		email,
+		redirectTo,
+		browserSessionKey,
+		upstreamClaims,
+		compatEmail,
+		compatEmailUser,
+		emailVerificationRequired,
+		forceEmailOnSignup,
+	); err != nil {
+		RedirectOAuthError(c, frontendCallback, "session_error", "failed to continue oauth login", "")
+		return
+	}
+	RedirectToFrontendCallback(c, frontendCallback)
+}
+
+// CompleteLinuxDoOAuthRegistration handles a browser-bound legacy invitation
+// completion by delegating to the shared transactional PendingHandler use case.
+func (h *LinuxDoHandler) CompleteLinuxDoOAuthRegistration(c *gin.Context) {
+	h.CompleteLegacyOAuthRegistration(c, LegacyOAuthRegistrationOptions{Provider: "linuxdo"})
+}
+
+// BuildLinuxDoAuthorizeURL encodes client, redirect, state, and optional
+// scopes into the configured authorize URL. A nonblank challenge adds the S256
+// PKCE parameters; unrelated existing query values remain in the parsed URL.
+func BuildLinuxDoAuthorizeURL(cfg identity.LinuxDoOAuthOptions, state string, codeChallenge string, redirectURI string) (string, error) {
+	u, err := url.Parse(cfg.AuthorizeURL)
+	if err != nil {
+		return "", fmt.Errorf("parse authorize_url: %w", err)
+	}
+
+	q := u.Query()
+	q.Set("response_type", "code")
+	q.Set("client_id", cfg.ClientID)
+	q.Set("redirect_uri", redirectURI)
+	if strings.TrimSpace(cfg.Scopes) != "" {
+		q.Set("scope", cfg.Scopes)
+	}
+	q.Set("state", state)
+	if strings.TrimSpace(codeChallenge) != "" {
+		q.Set("code_challenge", codeChallenge)
+		q.Set("code_challenge_method", "S256")
+	}
+
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// RedirectOAuthError builds a bounded error fragment and delegates frontend
+// redirect writing. Blank message or description fields are omitted, while
+// each supplied value passes through the shared fragment truncation rule.
+func RedirectOAuthError(c *gin.Context, frontendCallback string, code string, message string, description string) {
+	fragment := url.Values{}
+	fragment.Set("error", TruncateOAuthFragment(code))
+	if strings.TrimSpace(message) != "" {
+		fragment.Set("error_message", TruncateOAuthFragment(message))
+	}
+	if strings.TrimSpace(description) != "" {
+		fragment.Set("error_description", TruncateOAuthFragment(description))
+	}
+	RedirectOAuthFragment(c, frontendCallback, fragment)
+}
+
+// RedirectOAuthFragment replaces an accepted callback URL fragment with
+// encoded values and adds cache prevention headers. Parse failure or a non-HTTP
+// scheme redirects directly to the local dashboard before those headers are
+// set; relative and HTTP(S) callbacks remain allowed.
+func RedirectOAuthFragment(c *gin.Context, frontendCallback string, fragment url.Values) {
+	u, err := url.Parse(frontendCallback)
+	if err != nil {
+		// Invalid callback configuration cannot carry the prepared fragment. Send
+		// the browser to the known local dashboard before setting fragment response
+		// headers.
+		c.Redirect(http.StatusFound, LinuxDoOAuthDefaultRedirectTo)
+		return
+	}
+	// A parsed callback with another scheme bypasses fragment delivery as well.
+	// The local dashboard supplies a navigation destination for this rejected
+	// configuration.
+	if u.Scheme != "" && !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		c.Redirect(http.StatusFound, LinuxDoOAuthDefaultRedirectTo)
+		return
+	}
+	u.Fragment = fragment.Encode()
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
+	c.Redirect(http.StatusFound, u.String())
+}
+
+// OAuthSingleLine trims text and collapses whitespace runs into one
+// space-separated line.
+func OAuthSingleLine(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	return strings.Join(strings.Fields(value), " ")
+}
+
+// LinuxDoSetCookie emits the supplied encoded value at the LinuxDo browser
+// cookie path. maxAgeSec is seconds; the caller supplies HTTPS state, and
+// HttpOnly/SameSite Lax support provider callback navigation.
+func LinuxDoSetCookie(c *gin.Context, name string, value string, maxAgeSec int, secure bool) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     LinuxDoOAuthCookiePath,
+		MaxAge:   maxAgeSec,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// LinuxDoClearCookie emits deletion of a LinuxDo state cookie at its matching
+// path. The caller supplies HTTPS state, while HttpOnly and SameSite Lax
+// attributes match the browser continuation cookie.
+func LinuxDoClearCookie(c *gin.Context, name string, secure bool) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     LinuxDoOAuthCookiePath,
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// TruncateOAuthFragment trims fragment text and returns at most the configured
+// byte limit. Values within that limit pass through without UTF-8 validation,
+// while oversized values first select a byte prefix before URL encoding.
+//
+// The loop removes trailing bytes until the whole prefix is valid UTF-8. A
+// split final rune loses its partial bytes, and an invalid byte earlier in the
+// prefix also removes every later byte, potentially yielding empty text. This
+// shortening applies to credential fragments as well as error descriptions.
+func TruncateOAuthFragment(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if len(value) > LinuxDoOAuthMaxFragmentValueLen {
+		// The byte cap can split UTF-8. Back off the shortened tail until valid
+		// before URL encoding; this can leave fewer bytes than the cap.
+		value = value[:LinuxDoOAuthMaxFragmentValueLen]
+		for !utf8.ValidString(value) {
+			value = value[:len(value)-1]
+		}
+	}
+	return value
+}
+
+// NormalizeOAuthIntent returns login or bind_current_user after trimming and
+// case folding. Empty, login, and unknown inputs select login; bind is
+// accepted as the binding alias for provider start handlers.
+func NormalizeOAuthIntent(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", identity.OAuthIntentLogin:
+		return identity.OAuthIntentLogin
+	case "bind", identity.OAuthIntentBindCurrentUser:
+		return identity.OAuthIntentBindCurrentUser
+	default:
+		// Unknown labels cannot select authenticated binding. Continue as login so
+		// the provider flow still establishes an owner through its normal pending
+		// account checks.
+		return identity.OAuthIntentLogin
+	}
+}
+
+// CreateLinuxDoChoiceSession prepares account-choice state from provider and
+// local email observations, then stores the pending draft. The identity helper
+// owns policy precedence, and persistence errors remain visible to the
+// callback caller.
+func (h *LinuxDoHandler) CreateLinuxDoChoiceSession(
+	c *gin.Context,
+	identityKey identity.PendingAuthIdentityKey,
+	suggestedEmail string,
+	resolvedEmail string,
+	redirectTo string,
+	browserSessionKey string,
+	upstreamClaims map[string]any,
+	compatEmail string,
+	compatEmailUser *identity.User,
+	emailVerificationRequired bool,
+	forceEmailOnSignup bool,
+) error {
+	draft := identity.PrepareLinuxDoChoice(identityKey, suggestedEmail, resolvedEmail, redirectTo, browserSessionKey, upstreamClaims, compatEmail, compatEmailUser, emailVerificationRequired, forceEmailOnSignup)
+	return h.CreateOAuthPendingSession(c, draft)
+}

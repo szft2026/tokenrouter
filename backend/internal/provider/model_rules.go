@@ -1,0 +1,298 @@
+package provider
+
+import (
+	"slices"
+	"sort"
+	"strings"
+	"unicode"
+
+	"github.com/TokenFlux/TokenRouter/internal/protocol"
+	"github.com/TokenFlux/TokenRouter/internal/routing/capability"
+	"github.com/TokenFlux/TokenRouter/internal/routing/modelmap"
+)
+
+// model_rules.go prepares indexed provider model rules for repeated mapping,
+// effort-override lookup, and eligibility checks.
+// Catalogue and batch queries test many names against the same provider rules.
+// Prepared rules copy ordinary and effort-scoped mapping entries and index the
+// effective whitelist once, keeping raw mapping precedence separate from
+// trimmed, case-insensitive whitelist membership. Terminal mapping wildcards
+// are sorted by specificity per mapping table, while exact whitelist keys
+// retain Unicode EqualFold equivalence.
+//
+// Mapping factories and finite platform candidate factories are read during
+// preparation. Later checks reuse their captured values, but provider identity
+// and platform eligibility still come from a borrowed Record and callbacks that
+// may read its live credentials. Callers keep those inputs stable for the query.
+// Returned maps and candidate slices are copied so editing a query result does
+// not change the prepared mapping or candidate names.
+
+// ModelRulesSnapshot holds captured model configuration and matching indexes
+// together with the provider and eligibility callbacks used by a query.
+type ModelRulesSnapshot struct {
+	// record and rules remain borrowed while configuration indexes are copied.
+	// Keep the record and callback state stable because Supports reads their live
+	// platform and account eligibility during each query check.
+	record *Record            // provider used for eligibility
+	rules  ModelPlatformRules // platform callbacks for eligibility
+	// base and byEffort index ordinary and per-effort one-hop mappings;
+	// effortMapping retains the source-keyed copy exposed by EffortMapping.
+	base          modelmap.Compiled            // indexed ordinary model mapping
+	effortMapping EffortModelMapping           // captured source -> effort -> target map
+	byEffort      map[string]modelmap.Compiled // canonical effort -> indexed mapping
+	// exact indexes the trimmed effective whitelist using Unicode SimpleFold keys.
+	// whitelistMember constructs the same keys when checking each candidate model.
+	exact map[string]struct{} // folded exact whitelist keys
+	// qoder is populated only with a supplied Qoder normalizer. Later alias checks
+	// invoke that same callback to compare a requested route with captured keys.
+	qoder map[string]struct{}
+	// prefixes stores lowercased terminal wildcard prefixes from the effective
+	// scope. whitelistMember lowercases requested models before checking these prefixes.
+	prefixes []string // lowercased terminal wildcard prefixes
+	// configured stores sorted candidate spellings captured during preparation.
+	// ConfiguredModels returns a copied slice, leaving this collection query-owned.
+	configured []string
+}
+
+// PrepareModelRules captures ordinary mappings, effort-scoped overrides,
+// whitelist indexes, and finite configured candidates for repeated model
+// checks. A nil record produces a nonnil snapshot that rejects admission and
+// has empty configuration. Antigravity default selection requires its mapping
+// factory when no usable configured mapping exists.
+//
+// Each supplied factory is read at most once during preparation. Mapping and
+// whitelist collections become detached indexes, while record and eligibility
+// callbacks remain shared for subsequent checks. Callers keep those shared
+// inputs stable, including any credentials read by callbacks, for the query's
+// lifetime. Exact mapping precedence and Unicode whitelist equivalence match
+// the per-call helpers rather than introducing a separate admission policy.
+func PrepareModelRules(record *Record, defaults ModelMappingDefaults, rules ModelPlatformRules) *ModelRulesSnapshot {
+	result := &ModelRulesSnapshot{record: record, rules: rules, exact: map[string]struct{}{}}
+	if record == nil {
+		return result
+	}
+	mapping := ResolveModelMapping(record, defaults)
+	result.base = modelmap.Compile(mapping)
+	result.effortMapping = ResolveEffortModelMapping(record)
+	if grouped := groupEffortMappingByEffort(result.effortMapping); len(grouped) > 0 {
+		result.byEffort = make(map[string]modelmap.Compiled, len(grouped))
+		for effort, subset := range grouped {
+			result.byEffort[effort] = modelmap.Compile(subset)
+		}
+	}
+	var platformModels []string
+	if defaults.Models != nil {
+		platformModels = defaults.Models(record)
+	}
+	scope := record.effectiveModelScope(mapping)
+	for pattern := range scope {
+		pattern = strings.TrimSpace(pattern)
+		result.exact[modelWhitelistKey(pattern)] = struct{}{}
+		if prefix, wildcard := strings.CutSuffix(pattern, "*"); wildcard {
+			result.prefixes = append(result.prefixes, strings.ToLower(prefix))
+		}
+		if record.Platform == capability.PlatformQoder && rules.NormalizeQoder != nil {
+			if result.qoder == nil {
+				result.qoder = map[string]struct{}{}
+			}
+			result.qoder[rules.NormalizeQoder(pattern)] = struct{}{}
+		}
+	}
+	result.configured = configuredRequestModels(mapping, result.effortMapping, scope, platformModels, result.whitelistMember)
+	return result
+}
+
+// Mapping returns a caller-owned copy of the captured ordinary string mapping.
+// A nonnil snapshot is required. Nil mappings remain nil, and changes to the
+// returned map do not change subsequent snapshot matches.
+func (s *ModelRulesSnapshot) Mapping() map[string]string { return s.base.Mapping() }
+
+// RoutingSnapshot constructs a detached ModelRoutingSnapshot combining this
+// snapshot's captured ordinary and effort-scoped mappings.
+func (s *ModelRulesSnapshot) RoutingSnapshot() ModelRoutingSnapshot {
+	return NewModelRoutingSnapshotWithEffort(s.base.Mapping(), s.effortMapping)
+}
+
+// ConfiguredModels returns a copied slice of sorted configured candidate names.
+// A nonnil snapshot is required. Nil and empty slice shapes are retained, and
+// callers can edit the returned elements independently of the snapshot.
+func (s *ModelRulesSnapshot) ConfiguredModels() []string { return slices.Clone(s.configured) }
+
+// ResolveMappedModelForEffort returns one captured target using effort-scoped
+// overrides before ordinary mappings. A recognized nonblank effort checks its
+// precompiled effort index first using raw-before-trimmed precedence; on miss
+// or empty effort, ordinary mapping runs. The third return reports whether an
+// effort-scoped rule matched.
+func (s *ModelRulesSnapshot) ResolveMappedModelForEffort(model, effort string) (string, bool, bool) {
+	if normalized := protocol.NormalizeReasoningEffort(effort); normalized != "" && len(s.byEffort) > 0 {
+		if compiled, ok := s.byEffort[normalized]; ok {
+			if mapped, found := compiled.ResolveTrimmedFallback(model); found {
+				return mapped, true, true
+			}
+		}
+	}
+	mapped, found := s.base.ResolveTrimmedFallback(model)
+	return mapped, found, false
+}
+
+// MatchedEfforts returns every canonical reasoning effort in deterministic
+// order whose precompiled override table matches model. Unmatched models or
+// absent effort mappings return nil.
+func (s *ModelRulesSnapshot) MatchedEfforts(model string) []string {
+	if s == nil || len(s.byEffort) == 0 || model == "" {
+		return nil
+	}
+	var matched []string
+	for _, effort := range protocol.AllReasoningEfforts() {
+		compiled, ok := s.byEffort[effort]
+		if !ok {
+			continue
+		}
+		if _, found := compiled.ResolveTrimmedFallback(model); found {
+			matched = append(matched, effort)
+		}
+	}
+	return matched
+}
+
+// SupportsForEffort reports whether model under effort maps to an upstream
+// target passing the captured whitelist and current platform eligibility. Nil
+// snapshots and nil records reject the model; an empty effort checks ordinary
+// mapping only, keeping effort-free runtime requests from borrowing effort-only
+// rules.
+func (s *ModelRulesSnapshot) SupportsForEffort(model, effort string) bool {
+	if s == nil || s.record == nil {
+		return false
+	}
+	mapped, _, _ := s.ResolveMappedModelForEffort(model, effort)
+	return s.whitelisted(mapped) && s.record.modelPlatformAllows(mapped, s.rules)
+}
+
+// FinalModelWhitelisted checks captured scope membership and Qoder site
+// eligibility for a model already selected by the caller. Nil snapshots or records
+// reject it. This method uses model directly; full OpenAI OAuth eligibility is
+// evaluated by SupportsForEffort when required.
+func (s *ModelRulesSnapshot) FinalModelWhitelisted(model string) bool {
+	if s == nil || s.record == nil {
+		return false
+	}
+	if s.record.Platform == capability.PlatformQoder && s.rules.QoderCompatible != nil && !s.rules.QoderCompatible(model) {
+		return false
+	}
+	return s.whitelisted(model)
+}
+
+// whitelisted reports captured scope membership, including Qoder alias keys.
+// A nonnil snapshot is required. When ordinary membership misses and Qoder keys
+// were prepared, the retained normalizer checks the trimmed model's route key.
+func (s *ModelRulesSnapshot) whitelisted(model string) bool {
+	if s.whitelistMember(model) {
+		return true
+	}
+	// Qoder route aliases can differ from their whitelist spelling. Use the same
+	// normalizer that built qoder so alias checks compare the captured route keys.
+	if s.qoder != nil {
+		_, found := s.qoder[s.rules.NormalizeQoder(strings.TrimSpace(model))]
+		return found
+	}
+	return false
+}
+
+// whitelistMember checks trimmed models against exact keys and wildcard prefixes.
+// A nonnil snapshot is required. Empty indexes reject every model; a captured
+// global wildcard has an empty prefix and also accepts an empty model.
+func (s *ModelRulesSnapshot) whitelistMember(model string) bool {
+	model = strings.TrimSpace(model)
+	if _, found := s.exact[modelWhitelistKey(model)]; found {
+		return true
+	}
+	lower := strings.ToLower(model)
+	for _, prefix := range s.prefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// modelWhitelistKey gives exact whitelist names a common key under Unicode
+// EqualFold equivalence. It leaves surrounding whitespace intact, so callers
+// trim names before constructing or querying their whitelist indexes.
+//
+// ASCII capitals use lowercase keys. Other runes traverse their SimpleFold cycle
+// to choose one representative, then lowercase an ASCII capital representative.
+// This joins such equivalents as K and the Kelvin sign, or the sigma forms,
+// without treating general lowercasing as equivalent to EqualFold. Wildcard
+// prefixes use their separately documented lowercase comparison.
+func modelWhitelistKey(value string) string {
+	return strings.Map(func(r rune) rune {
+		// ASCII letters can use direct lowercase arithmetic.
+		if r < unicode.MaxASCII {
+			if r >= 'A' && r <= 'Z' {
+				return r + ('a' - 'A')
+			}
+			return r
+		}
+		// SimpleFold can link more than an upper/lower pair. Choose a cycle-wide
+		// representative so every exact-key spelling in that equivalence class agrees.
+		minimum := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			if next < minimum {
+				minimum = next
+			}
+		}
+		if minimum >= 'A' && minimum <= 'Z' {
+			return minimum + ('a' - 'A')
+		}
+		return minimum
+	}, value)
+}
+
+// configuredRequestModels returns sorted, distinct configured candidate names.
+// Concrete scope entries are included directly; platform names require allows,
+// and both ordinary and effort-scoped mapping sources qualify according to
+// their target's membership. The allows callback must be callable whenever
+// supplied platform names or mappings need it.
+//
+// Every name containing an asterisk is excluded as a concrete mapping endpoint
+// or scope name. Nonempty targets can themselves become candidates, while an
+// empty target can still admit its concrete source if allows accepts it. Spelling
+// and whitespace are retained, including empty concrete sources. Callers apply
+// platform and protocol admission after this finite candidate collection.
+func configuredRequestModels(mapping map[string]string, effortMapping EffortModelMapping, scope map[string]struct{}, platformModels []string, allows func(string) bool) []string {
+	models := make(map[string]struct{})
+	for model := range scope {
+		if !strings.Contains(model, "*") {
+			models[model] = struct{}{}
+		}
+	}
+	for _, model := range platformModels {
+		if allows(model) {
+			models[model] = struct{}{}
+		}
+	}
+	for source, target := range mapping {
+		if target != "" && !strings.Contains(target, "*") && allows(target) {
+			models[target] = struct{}{}
+		}
+		if !strings.Contains(source, "*") && allows(target) {
+			models[source] = struct{}{}
+		}
+	}
+	for source, efforts := range effortMapping {
+		for _, target := range efforts {
+			if target != "" && !strings.Contains(target, "*") && allows(target) {
+				models[target] = struct{}{}
+			}
+			if !strings.Contains(source, "*") && allows(target) {
+				models[source] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(models))
+	for model := range models {
+		out = append(out, model)
+	}
+	sort.Strings(out)
+	return out
+}

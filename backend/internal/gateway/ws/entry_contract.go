@@ -1,0 +1,298 @@
+package ws
+
+import (
+	"context"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/TokenFlux/TokenRouter/internal/gateway/completion"
+	gatewayexecution "github.com/TokenFlux/TokenRouter/internal/gateway/execution"
+	"github.com/TokenFlux/TokenRouter/internal/gateway/failover"
+	"github.com/TokenFlux/TokenRouter/internal/moderation"
+	"github.com/TokenFlux/TokenRouter/internal/provider"
+	"github.com/TokenFlux/TokenRouter/internal/routing"
+	"github.com/TokenFlux/TokenRouter/internal/scheduler"
+)
+
+// entry_contract.go defines the identities, operations, and per-turn callbacks
+// used by WebSocket entry execution. Entry data separates validated Key and
+// subject facts from provider selection, turn callbacks, and completion inputs,
+// letting RunEntry retain the current logical request across attempts.
+
+// EntryKey supplies validated Key access data retained by upgraded connection
+// orchestration.
+type EntryKey struct {
+	ID int64 // authenticated API Key identifier
+
+	GroupID *int64 // selected request group identifier
+	// ModelMapping is read while rewriting tool model fields. RunEntry retains
+	// this map by reference, so the connection caller keeps its entries stable
+	// during execution.
+	ModelMapping map[string]string // API Key additional-model redirects
+	// FastModePolicy initializes the attempt's policy value. RefreshFastPolicy
+	// enables per-turn reads; failed reads retain the most recently accepted
+	// policy in that attempt.
+	FastModePolicy    string // initial authenticated Fast policy
+	RefreshFastPolicy bool   // per-turn Fast refresh enabled
+	// Group supplies reasoning caps and mappings for this connection's hooks. The
+	// input is shared, so callers keep it stable while execution reads those
+	// fields.
+	Group *EntryGroup // authenticated group policy view
+}
+
+// EntryGroup supplies the group policy values inherited by per-turn execution
+// hooks.
+type EntryGroup struct {
+	OpenAIPersistentDisabled bool                          // deny persistent reasoning
+	EffortPolicy             routing.ReasoningEffortPolicy // fixed effort controls for all platforms
+	ImagesAllowed            bool                          // group Responses image permission
+}
+
+// EntryInput contains connection access data and first-turn execution context
+// for RunEntry.
+type EntryInput struct {
+	Logger *zap.Logger // optional connection diagnostics
+	// Key is required and shared for the connection lifetime. The caller completes
+	// authentication and group selection before RunEntry receives this access
+	// view.
+	Key       *EntryKey // validated connection access view
+	SubjectID int64     // authenticated user identity for session affinity
+	Platform  string    // request platform used during compatible provider selection
+	// ClientLifecycleContext captures the client lifetime before ingress lease
+	// control is added. Execution adapters use it when separating downstream
+	// writes from lease-loss closure.
+	ClientLifecycleContext context.Context // client lifetime before lease
+	FirstTurnStartedAt     time.Time       // first frame acceptance time
+
+	Codex               bool // client uses Codex preparation
+	MaxProviderSwitches int  // allowed provider replacement count
+}
+
+// EntryProvider supplies selected provider eligibility and display name.
+type EntryProvider struct {
+	provider.ProviderSnapshot        // selected provider eligibility snapshot
+	Name                      string // selected provider display name
+}
+
+// EntrySelection carries the selected provider target and its admission
+// resource outcome.
+type EntrySelection struct {
+	Provider *EntryProvider // selected provider eligibility view
+	// Acquired and ReleaseFunc describe a slot already reserved during selection.
+	// Otherwise WaitPlan permits RunEntry to try provider admission before
+	// credential and forwarding work.
+	Acquired    bool                        // provider slot already acquired
+	ReleaseFunc func()                      // selected slot release callback
+	WaitPlan    *scheduler.ProviderWaitPlan // optional provider admission plan
+	// Target is required when Provider is present. The adapter binds that target
+	// to the same selected provider and attempt feedback data.
+	Target EntryTarget // selected provider execution operations
+}
+
+// EntryDecision records scheduler observations used by entry logging and
+// continuation preparation.
+type EntryDecision struct {
+	Layer          string // scheduler selection layer label
+	CandidateCount int    // reported scheduler candidate count
+	// StickyPreviousHit controls first-frame continuation retention. RunEntry
+	// removes a movable previous_response_id when selection has no matching
+	// prior-response affinity hit.
+	StickyPreviousHit bool // continuation provider affinity found
+}
+
+// EntryClose records a recognized client close instruction for entry error
+// presentation.
+type EntryClose struct {
+	ClientEnded   bool   // downstream ended the connection normally
+	ProviderFault bool   // recognized upstream failure eligible for feedback
+	Status        int    // WebSocket close status code
+	Reason        string // client close reason text
+	// Present reports recognition of the gateway close instruction. Status and
+	// Reason are forwarded on recognized exits; clean untyped client exits use
+	// normal closure.
+	Present bool // typed close instruction recognized
+}
+
+// EntryCyberSnapshot retains prompt excerpt and moderation input for a turn
+// warning.
+type EntryCyberSnapshot struct {
+	Excerpt string                            // captured client prompt excerpt
+	Input   moderation.ContentModerationInput // captured content moderation input
+}
+
+// EntryTarget performs execution and feedback operations for one selected
+// provider.
+type EntryTarget interface {
+	// MappedModel resolves the provider model used by scheduling and usage
+	// feedback under the supplied turn or scheduling context.
+	MappedModel(context.Context, string) string
+	// Report records the outcome for the supplied scheduling model and optional
+	// TTFT milliseconds. Nil denotes unobserved TTFT; RunEntry forwards
+	// the selected turn's result pointer after excluding local warmup completion.
+	Report(string, bool, *int)
+	// Switched records replacement of this selection in scheduler attempt
+	// statistics.
+	Switched()
+	// Credential obtains credentials for the admitted provider.
+	Credential(context.Context) error
+	// EnforceClient checks the selected provider's allowed client and fingerprint
+	// policy against the first request. A failure prevents running that provider
+	// and becomes a local client close response.
+	EnforceClient(context.Context, []byte) error
+	// ResolveRouting validates provider eligibility, model pricing, and optional
+	// cost-guard holds for the current turn's payload and mapped model. The
+	// context carries the current route plan and image intent; successful output
+	// supplies the group/provider routing model used by execution.
+	ResolveRouting(context.Context, string, bool, []byte) (string, error)
+	// Warning records upstream risk evidence with the captured prompt and
+	// moderation input for its turn.
+	Warning(context.Context, string, int, []byte, string, EntryCyberSnapshot)
+	// RecordMarked processes the saved risk marker for this turn and reports
+	// whether it was handled. RunEntry uses true to block later turns; handling
+	// does not establish successful warning persistence or background submission.
+	RecordMarked(context.Context, string, bool, []byte, routing.PricingUsageFields, string) bool
+	// UpdateUsage publishes OAuth usage observations from the completed response
+	// headers.
+	UpdateUsage(context.Context, map[string][]string)
+	// PrepareCompletion captures provider, access, result, mapping, request, and
+	// pricing-time data for background settlement. It returns a prepared
+	// completion input whose referenced source values must remain valid until
+	// capture is complete.
+	PrepareCompletion(context.Context, *gatewayexecution.Observation, TurnCapture, string, routing.GroupMappingResult, []byte, bool) *completion.Input
+	// BeginPreemption optionally registers ownership for the selected provider and
+	// request session. When armed is true, RunEntry adopts the returned context
+	// and invokes cleanup on connection exit, retaining that registration through
+	// nested forwarding.
+	BeginPreemption(context.Context, []byte) (context.Context, func(), bool)
+	// Run executes the selected provider using its credentials, upgraded socket,
+	// first payload, and turn hooks. The target reports turn outcomes through
+	// AfterTurn and returns a final execution or connection error.
+	//
+	// Per-turn hooks keep admission and completion attached to the logical request
+	// even when this execution spans multiple frames. A later-turn provider
+	// failover needs CurrentTurnFailoverError with a self-contained current
+	// payload; otherwise entry would only have the initial attempt bytes. A nil
+	// error ends provider iteration for this connection.
+	Run(context.Context, []byte, *OpenAIIngressHooks) error
+	// LogFailure records selected-provider diagnostics for a final unhandled
+	// execution error.
+	LogFailure(error)
+}
+
+// EntryPorts supplies HTTP and application operations required by upgraded
+// connection orchestration.
+type EntryPorts interface {
+	// Prompt applies user prompt replacement before first-frame model parsing and
+	// moderation.
+	Prompt(context.Context, []byte) []byte
+	// Redirect applies API Key model redirection and records its trace in the
+	// returned context. RunEntry keeps the client identifier separately, then uses
+	// the redirected model for moderation and group planning.
+	Redirect(context.Context, string) (context.Context, string)
+	// BindContext attaches the derived entry context to the owning HTTP request.
+	BindContext(context.Context)
+	// ObserveFirst publishes the client model and connection diagnostics.
+	ObserveFirst(string, *zap.Logger)
+	// CaptureCyber captures prompt and moderation evidence from the supplied
+	// request body.
+	CaptureCyber([]byte) EntryCyberSnapshot
+	// Moderate evaluates the request model and payload for local content
+	// rejection. A blocked decision is presented before returning its
+	// close instruction. Nil allows normal entry.
+	Moderate(context.Context, string, []byte) *ClientCloseError
+	// RejectBlockedSession emits, closes and records a session block in that order.
+	RejectBlockedSession(context.Context, string, []byte) bool
+	// BlockedMessage returns the configured client reason used to close a blocked
+	// session.
+	BlockedMessage() string
+	// Plan attaches the current group route plan and returns its model mapping.
+	// Entry calls it independently for first admission, later-turn routing, and
+	// completion so each phase receives the applicable model source rules.
+	Plan(context.Context, string) (context.Context, routing.GroupMappingResult)
+	// ImageIntent applies group mapping before checking explicit generation.
+	ImageIntent(string, []byte, routing.GroupMappingResult) ([]byte, bool)
+	// PolicyDenied marks local policy rejection in this request's Ops observation.
+	PolicyDenied()
+	// FeatureDenied marks local feature rejection in this request's Ops
+	// observation.
+	FeatureDenied()
+	// AcquireKey reserves this turn's API Key request allowance and returns its
+	// lease context and release callback. Success supplies a usable release;
+	// errors carry a CloseInfo-readable instruction. Entry retains the reservation
+	// through provider retries and releases it after terminal completion.
+	AcquireKey(context.Context) (context.Context, func(), error)
+	// AcquireUser tries the user concurrency slot and returns its release
+	// callback, acquisition flag, or failure. Entry owns successful release
+	// between turns and on exit; false acquisition closes the client as busy.
+	AcquireUser(context.Context) (func(), bool, error)
+	// AcquireProvider tries the selected provider's slot with the supplied limit.
+	// Entry owns successful release before provider replacement and between turns;
+	// false acquisition is a busy result, separate from an operation error.
+	AcquireProvider(context.Context, int64, int) (func(), bool, error)
+	// Eligibility checks initial funding after user-slot acquisition and
+	// subscription loading. A returned error rejects the connection before Key
+	// request admission and provider selection; later turns use AuthorizeTurn to
+	// refresh identity and funding.
+	Eligibility(context.Context) error
+	// AuthorizeTurn reauthenticates current identity, protocol permission, and
+	// funding after later user admission. It refreshes the request Key used for
+	// admission while already admitted turn completion retains its captured
+	// connection attribution.
+	AuthorizeTurn(context.Context) error
+	// SessionHash derives the scheduler session identity from headers, payload,
+	// and fallback seed. The supplied seed distinguishes group, user, and Key when
+	// an explicit session identity is unavailable.
+	SessionHash([]byte, string) string
+	// ExplicitHash returns the hash derived from explicit client session identity
+	// when available. Empty means no explicit session was supplied, so entry skips
+	// that isolation check while retaining its separately derived scheduler hash.
+	ExplicitHash([]byte) string
+	// Isolate verifies that the supplied explicit or continuation session can be
+	// used by this connection.
+	Isolate(context.Context, string, string) *ClientCloseError
+	// ValidateOwner reports whether the supplied continuation response ID belongs
+	// to the authenticated user or legacy API Key in the selected group. Storage
+	// errors are returned alongside the ownership flag so callers can log lookup
+	// failures before rejecting unauthorized continuation.
+	ValidateOwner(context.Context, string) (bool, error)
+	// Guardian adds parent-affinity hints derived from the current request payload
+	// and model.
+	Guardian(context.Context, []byte, string) context.Context
+	// Select chooses an eligible provider using continuation, session, model, and
+	// excluded-provider state. Capability and move flags constrain transport
+	// routing; the result distinguishes a reserved slot from a wait plan and
+	// supplies scheduler observations.
+	Select(context.Context, string, string, string, map[int64]struct{}, bool, bool, string) (*EntrySelection, EntryDecision, error)
+	// SelectionLogError converts selection failure details for the compatible
+	// request platform's diagnostics.
+	SelectionLogError(error, string) error
+	// BindSticky records session-to-provider affinity after provider admission
+	// succeeds. A failed write is logged while entry continues using that selected
+	// provider, because affinity storage is advisory for subsequent requests.
+	BindSticky(context.Context, string, int64) error
+	// RefreshFast reads and normalizes current API Key Fast policy for a turn. Its
+	// boolean reports a usable refreshed value; false leaves the attempt's last
+	// accepted policy available to ResolveFastModePolicy.
+	RefreshFast(context.Context) (string, bool)
+	// CloseFailover presents the exhausted provider failure and closes the client
+	// socket.
+	CloseFailover(*failover.UpstreamFailoverError)
+	// Close sends the selected WebSocket status and reason to the upgraded client.
+	Close(int, string)
+	// CloseInfo extracts a recognized gateway close instruction for entry
+	// presentation. Present distinguishes typed instructions from ordinary errors;
+	// callers use that distinction when choosing clean-client or proxy-failure
+	// close handling.
+	CloseInfo(error) EntryClose
+	// ClearCyber clears the risk marker and Ops state after processing one turn.
+	ClearCyber()
+	// SubmitCompletion hands off only the frozen turn and its image count.
+	SubmitCompletion(context.Context, *completion.Input, int)
+}
+
+// AllowsOpenAIPersistent reports whether this entry group permits OpenAI
+// Responses persistent reasoning. Nil groups return true.
+func (g *EntryGroup) AllowsOpenAIPersistent() bool {
+	return g == nil || !g.OpenAIPersistentDisabled
+}
