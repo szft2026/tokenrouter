@@ -38,6 +38,7 @@ func TestResponsesZstdSettings(t *testing.T) {
 	check(0, 0)
 	require.Error(t, NormalizeProviderProtocols(record))
 	record.Type = capability.ProviderTypeAPIKey
+	record.Credentials = nil
 	record.Platform = capability.PlatformDeepseek
 	check(8192, 10)
 	require.NoError(t, NormalizeProviderProtocols(record))

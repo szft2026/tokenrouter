@@ -43,6 +43,21 @@ jobs:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
 
+      - name: Auto-format sources
+        run: |
+          cd backend && gofmt -w .
+          cd ../frontend && pnpm exec prettier --write src/i18n/locales/zh/admin/providers.ts src/i18n/locales/en/admin/providers.ts src/views/admin/providers/create/CreateProviderModal.vue src/views/admin/providers/edit/EditProviderModal.vue src/views/admin/providers/form-model/providerFormExtra.ts src/views/admin/providers/form-model/providerFormHydration.ts
+
+      - name: Commit formatting changes
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: auto-format"
+            git push
+          fi
+
       - name: Build backend
         working-directory: backend
         env:
