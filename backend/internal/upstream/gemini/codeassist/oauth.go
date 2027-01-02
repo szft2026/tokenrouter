@@ -53,8 +53,11 @@ const (
 	// GeminiCLIOAuthClientID and GeminiCLIOAuthClientSecret select the built-in
 	// CLI identity. EffectiveOAuthConfig applies its scope-filter policy by
 	// comparing this client ID.
-	GeminiCLIOAuthClientID     = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com"
-	GeminiCLIOAuthClientSecret = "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"
+	// NOTE (fork): upstream bundled Google CLI OAuth client id/secret were removed
+	// here so the repository passes GitHub push protection. Provide a custom
+	// OAuth client (both client_id and client_secret) instead.
+	GeminiCLIOAuthClientID     = "REPLACE_WITH_YOUR_GEMINI_CLI_OAUTH_CLIENT_ID"
+	GeminiCLIOAuthClientSecret = "REPLACE_WITH_YOUR_GEMINI_CLI_OAUTH_CLIENT_SECRET"
 
 	// GeminiCLIUserAgent supplies the client identity sent with Code Assist and
 	// Resource Manager requests and wrapped internal generation requests.

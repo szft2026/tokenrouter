@@ -33,15 +33,18 @@ import (
 const (
 	// bundledOAuthClientSecret supplies the default client identity when startup
 	// configuration does not provide an explicit OAuth application secret override.
-	bundledOAuthClientSecret = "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"
+	// NOTE (fork): the upstream project bundles a Google OAuth client id/secret here.
+	// They were removed in this fork so the repository passes GitHub push protection.
+	// Configure your own OAuth client via provider.antigravity.oauth_client_secret.
+	bundledOAuthClientSecret = "REPLACE_WITH_YOUR_GOOGLE_OAUTH_CLIENT_SECRET"
 
 	// UserInfoURL selects the OAuth account endpoint queried with a bearer access
 	// token by Client.
 	UserInfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
 
 	// ClientID identifies the configured OAuth application in consent, token
-	// exchange, and refresh requests.
-	ClientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+	// exchange, and refresh requests. Fork: upstream bundled id removed.
+	ClientID = "REPLACE_WITH_YOUR_GOOGLE_OAUTH_CLIENT_ID"
 
 	// DefaultUserAgentVersion and MinSupportedUserAgentVersion define the
 	// built-in Hub release and the minimum upstream version accepted before
