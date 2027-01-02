@@ -127,5 +127,5 @@ func BuildRequestPassthrough(ctx context.Context, body []byte, token string, opt
 		}
 	}
 
-	return req, body, nil
+	return options.RequestZstd.Apply(req, body), body, nil
 }

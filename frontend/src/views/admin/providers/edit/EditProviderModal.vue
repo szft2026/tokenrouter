@@ -1016,6 +1016,7 @@
                 :options="webSearchEmulationOptions"
               />
             </SettingRow>
+            <ResponsesZstdFields v-model="responsesZstd" />
           </SettingsSection>
 
           <TLSFingerprintFields

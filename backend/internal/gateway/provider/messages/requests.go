@@ -11,6 +11,7 @@ import (
 	"github.com/TokenFlux/TokenRouter/internal/gateway/provider/modelinput"
 	"github.com/TokenFlux/TokenRouter/internal/gateway/provider/transport"
 	"github.com/TokenFlux/TokenRouter/internal/gateway/requeststate"
+	"github.com/TokenFlux/TokenRouter/internal/infra/httpclient"
 	"github.com/TokenFlux/TokenRouter/internal/protocol"
 	"github.com/TokenFlux/TokenRouter/internal/protocol/wirejson"
 	"github.com/TokenFlux/TokenRouter/internal/provider"
@@ -311,6 +312,7 @@ func (r *Runtime) requestOptions(ctx context.Context, output HTTPBoundary, state
 		MaskSession:      target.View().IsSessionIDMaskingEnabled(),
 		APIKeyBearer:     gatewayadapter.ExecutionProtocolRecord(target).GetAnthropicAPIKeyAuthScheme() == provider.AnthropicAPIKeyAuthSchemeAuthorizationBearer,
 		ClientHeaders:    output.RequestHeaders(),
+		RequestZstd:      messagesZstdPolicy(target),
 		ApplyOverrides: func(headers http.Header) {
 			transport.ApplyExecutionHeadersWithModel(ctx, target, model, headers)
 		},
@@ -417,4 +419,18 @@ func (r *Runtime) countOptions(ctx context.Context, output HTTPBoundary, state *
 // construction continues its remaining beta rules.
 func (r *Runtime) checkBetaTokens(ctx context.Context, tokens []string) error {
 	return modelinput.CheckAnthropicBetaTokensBlock(ctx, tokens)
+}
+
+// messagesZstdPolicy returns the selected provider's outbound zstd encoding
+// policy for native Anthropic Messages requests. Non-API-key providers and
+// providers without compression enabled return nil (uncompressed JSON).
+func messagesZstdPolicy(target *gatewayadapter.ExecutionProvider) *httpclient.RequestZstd {
+	if target == nil {
+		return nil
+	}
+	minBytes, level := target.Record.ResponsesZstd()
+	if minBytes <= 0 {
+		return nil
+	}
+	return &httpclient.RequestZstd{MinBytes: minBytes, Level: level}
 }

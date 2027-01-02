@@ -595,6 +595,7 @@ export function hydrateProviderFormDraft(
       extra?.anthropic_apikey_auth_scheme === 'authorization_bearer'
         ? 'authorization_bearer'
         : 'x_api_key'
+    responsesZstd.value = readResponsesZstd(newProvider.extra)
     const wsVal = extra?.web_search_emulation
     if (wsVal === 'enabled' || wsVal === 'disabled') {
       webSearchEmulationMode.value = wsVal

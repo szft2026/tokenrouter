@@ -1,0 +1,120 @@
+name: Fork Build
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-amd64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: frontend/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        working-directory: frontend
+        run: pnpm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Auto-format sources
+        run: |
+          cd backend && gofmt -w .
+          cd ../frontend && pnpm exec prettier --write src/i18n/locales/zh/admin/providers.ts src/i18n/locales/en/admin/providers.ts src/views/admin/providers/create/CreateProviderModal.vue src/views/admin/providers/edit/EditProviderModal.vue src/views/admin/providers/form-model/providerFormExtra.ts src/views/admin/providers/form-model/providerFormHydration.ts
+
+      - name: Commit formatting changes
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: auto-format"
+            git push
+          fi
+
+      - name: Build backend
+        working-directory: backend
+        env:
+          CGO_ENABLED: 0
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          set +e
+          : > ../build.log
+          mkdir -p ../prebuilt
+          go build ./... >> ../build.log 2>&1
+          code=$?
+          go build -tags=embed -trimpath -o ../prebuilt/tokenrouter_linux_amd64 ./cmd/server >> ../build.log 2>&1
+          code2=$?
+          echo "compile=$code binary=$code2"
+          tail -60 ../build.log
+          if [ $code -ne 0 ] || [ $code2 -ne 0 ]; then exit 1; fi
+
+      - name: Diagnostics (fmt, vet, targeted tests, frontend lint)
+        continue-on-error: true
+        run: |
+          set +e
+          {
+            echo "=== gofmt -l (backend) ==="
+            cd backend && gofmt -l . 2>&1
+            echo "=== go vet ==="
+            go vet ./internal/provider/ ./internal/gateway/provider/messages/ ./internal/upstream/anthropic/ ./internal/upstream/openai/ ./internal/gateway/httpapi/exchange/ 2>&1
+            echo "=== go test (targeted) ==="
+            go test ./internal/provider/ ./internal/gateway/provider/messages/ ./internal/upstream/anthropic/ ./internal/upstream/openai/ ./internal/gateway/httpapi/exchange/ 2>&1 | tail -80
+            cd ..
+            echo "=== frontend lint:check ==="
+            cd frontend && pnpm run lint:check 2>&1 | tail -60
+            echo "=== frontend typecheck ==="
+            pnpm run typecheck 2>&1 | tail -60
+          } >> "$GITHUB_WORKSPACE/build.log" 2>&1
+
+      - name: Publish build log
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f build.log ]; then
+            gh release view fork-build >/dev/null 2>&1 || gh release create fork-build --title "Fork build" --notes "Automated fork build"
+            gh release upload fork-build build.log --clobber || true
+          fi
+
+      - name: Package
+        if: success()
+        run: |
+          cd prebuilt
+          sha256sum tokenrouter_linux_amd64 > tokenrouter_linux_amd64.sha256
+          tar czf tokenrouter_linux_amd64.tar.gz tokenrouter_linux_amd64
+
+      - name: Publish binary to fork-build release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view fork-build >/dev/null 2>&1 || gh release create fork-build --title "Fork build" --notes "Automated fork build"
+          gh release upload fork-build prebuilt/tokenrouter_linux_amd64.tar.gz prebuilt/tokenrouter_linux_amd64.sha256 --clobber

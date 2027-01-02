@@ -1033,8 +1033,9 @@ export default {
       imagesURLToB64JSON: '自动补全图片 Base64',
       imagesURLToB64JSONDesc:
         '非流式生图结果只有 URL 时，下载图片并补全 b64_json。明确请求 URL 格式时不转换；下载失败仍返回原始 URL。',
-      zstdEnabled: '使用 zstd 压缩 Responses 请求体',
-      zstdHint: '仅在上游支持 zstd 时开启。上游拒收时沿用现有错误策略。',
+      zstdEnabled: '使用 zstd 压缩上游请求体（Responses / Chat / Messages）',
+      zstdHint:
+        '仅在上游支持 zstd 时开启。适用于 Responses、Chat Completions 与 Anthropic Messages 的 JSON 请求体。上游拒收时沿用现有错误策略。',
       zstdMinBytes: '最小 JSON 体积（字节）',
       zstdInvalidMinBytes: '最小压缩体积必须为正整数字节数。',
       zstdMinBytesHint: '按改写后的请求体计算。2 MB 等于 2,000,000 字节。',

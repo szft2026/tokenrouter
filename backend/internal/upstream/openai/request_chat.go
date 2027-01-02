@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/TokenFlux/TokenRouter/internal/infra/httpclient"
 	"github.com/TokenFlux/TokenRouter/internal/upstream"
 )
 
@@ -34,6 +35,9 @@ type CCRequestOptions struct {
 	FinalizeHeaders  func(http.Header)                           // required final header writer
 	Do               func(*http.Request) (*http.Response, error) // required HTTP exchange callback
 	TransportError   func(error) error                           // required transport failure translator
+	// RequestZstd optionally compresses the finalized JSON body for this
+	// dispatch. A nil policy leaves the body unchanged.
+	RequestZstd *httpclient.RequestZstd `json:"-"` // optional outbound zstd encoding policy
 }
 
 // SendChatRequest builds and sends a Chat POST with required option callbacks.
@@ -67,6 +71,7 @@ func SendChatRequest(ctx context.Context, body []byte, options CCRequestOptions)
 	}
 	options.PrepareTransport(request)
 	options.FinalizeHeaders(request.Header)
+	request = options.RequestZstd.Apply(request, body)
 	response, err := options.Do(request)
 	if err != nil {
 		return nil, options.TransportError(err)

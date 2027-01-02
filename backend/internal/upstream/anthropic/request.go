@@ -9,6 +9,7 @@ import (
 
 	"github.com/tidwall/gjson"
 
+	"github.com/TokenFlux/TokenRouter/internal/infra/httpclient"
 	logger "github.com/TokenFlux/TokenRouter/internal/infra/telemetry/logging"
 	wire "github.com/TokenFlux/TokenRouter/internal/protocol/anthropic"
 )
@@ -95,6 +96,9 @@ type RequestOptions struct {
 	// after header overrides. The callback is optional and synchronous;
 	// passthrough builders do not invoke it.
 	Capture func(*http.Request, []byte)
+	// RequestZstd optionally compresses the finalized JSON body for this
+	// dispatch. A nil policy leaves the body unchanged.
+	RequestZstd *httpclient.RequestZstd
 }
 
 // SetAPIKeyAuthHeader writes token with the selected Anthropic API-key scheme.
@@ -307,5 +311,5 @@ func BuildRequest(ctx context.Context, body []byte, token, tokenType, modelID st
 	if options.Capture != nil {
 		options.Capture(req, body)
 	}
-	return req, body, nil
+	return options.RequestZstd.Apply(req, body), body, nil
 }

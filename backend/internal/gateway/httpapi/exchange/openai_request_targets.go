@@ -113,6 +113,7 @@ func (s *OpenAIRequests) SendChat(
 	wireModel, _ := readOpenAIRoutingBodyFields(body)
 	return openai.SendChatRequest(ctx, body, openai.CCRequestOptions{
 		URL: targetURL, Token: bearerToken, Stream: stream, Headers: c.Request.Header,
+		RequestZstd:     zstdPolicyForProvider(provider),
 		RequestContext:  transport.DetachUpstreamContext,
 		ObserveEndpoint: func() { gatewayhttp.SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions") },
 		AllowHeader:     func(name string) bool { return openaiCCRawAllowedHeaders[name] },
@@ -184,7 +185,8 @@ func (s *OpenAIRequests) BuildAnthropic(ctx context.Context, c *gin.Context, pro
 	policyCtx := anthropicPolicyContext(ctx, c)
 	req, prepared, err := anthropic.BuildNativeAnthropicRequest(ctx, body, apiKey, targetURL, anthropic.NativeAnthropicRequestOptions{
 		Headers: headers, GetHeader: anthropic.GetHeaderRaw, OverrideValue: transport.BindExecutionHeaderValueWithModel(ctx, provider, wireModel),
-		Sanitize: anthropic.SanitizeAnthropicBodyForBetaTokens, AllowedHeader: func(key string) bool { return anthropic.AllowedHeaders[key] },
+		RequestZstd: zstdPolicyForProvider(provider),
+		Sanitize:    anthropic.SanitizeAnthropicBodyForBetaTokens, AllowedHeader: func(key string) bool { return anthropic.AllowedHeaders[key] },
 		WireCasing: anthropic.ResolveWireCasing, AddHeader: anthropic.AddHeaderRaw, SetHeader: anthropic.SetHeaderRaw,
 		AuthHeader: func(h http.Header, key string) {
 			anthropic.SetAPIKeyAuthHeader(h, gatewayprovider.ExecutionProtocolRecord(provider).GetAnthropicAPIKeyAuthScheme() == providercore.AnthropicAPIKeyAuthSchemeAuthorizationBearer, key)
@@ -262,4 +264,19 @@ func anthropicPolicyContext(ctx context.Context, c *gin.Context) context.Context
 		}
 	}
 	return ctx
+}
+
+// zstdPolicyForProvider returns the selected provider's outbound zstd request
+// encoding policy. API-key providers opt in through their extra settings; any
+// other provider (or a disabled policy) returns nil so the JSON body is sent
+// unchanged.
+func zstdPolicyForProvider(provider *gatewayprovider.ExecutionProvider) *httpclient.RequestZstd {
+	if provider == nil {
+		return nil
+	}
+	minBytes, level := provider.Record.ResponsesZstd()
+	if minBytes <= 0 {
+		return nil
+	}
+	return &httpclient.RequestZstd{MinBytes: minBytes, Level: level}
 }
